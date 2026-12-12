@@ -5,8 +5,7 @@ Aquí vive **toda** la lógica. Es una librería (`lib.rs`), no un binario.
 
 ## Idea
 
-Un solo sitio donde está la auth, que distintos servicios importan. Lo que la
-crate NO hace a propósito:
+Un solo sitio donde está la auth, que distintos servicios importan. Lo que la crate NO hace a propósito:
 
 - No manda correos (define el trait `Mailer`, la app lo implementa).
 - No decide qué usuarios crear en OAuth (trait `UserProvisioner`).
@@ -70,12 +69,36 @@ oauth_accounts(id uuid pk, user_id uuid fk, provider text,
 ### Fase 0 — Esqueleto
 - Convertir a librería: `src/lib.rs` con los módulos, `main.rs` fuera o mínimo.
 - `Cargo.toml` con: `axum`, `tokio`, `sqlx` (postgres, runtime-tokio-rustls,
-  migrate, uuid, chrono), `serde`, `serde_json`, `argon2`, `jsonwebtoken`,
+  migrate, uuid, time), `serde`, `serde_json`, `argon2`, `jsonwebtoken`,
   `rand`, `sha2`, `base64`, `tracing`, `thiserror`.
+
+  **Fechas: usar `time`, no `chrono`.** chrono está marcado como unmaintained
+  en RustSec (RUSTSEC-2026-0543, nov 2026) y su propio README recomienda
+  migrar a `jiff` o `time`. sqlx soporta `time` nativamente (feature `time`,
+  `sqlx::types::time`), así que `timestamptz` <-> `time::OffsetDateTime` va
+  directo. Fijar la versión y correr `cargo audit` en CI: `time` también ha
+  tenido advisories puntuales (RUSTSEC-2026-0009, DoS por stack exhaustion,
+  ya corregido).
 - `config.rs`, `db.rs` (pool + migraciones), `error.rs` (`AppError` →
   `IntoResponse`), `state.rs` (`AppState`).
 
 **Hecho cuando:** `cargo build` compila y `cargo test` corre (sin tests aún).
+
+### Decisión: Postgres, no `AnyPool`
+
+`sqlx::any::AnyPool` elige driver en runtime según la URL, pero **rompe los
+macros `query!`/`query_as!`** (se compilan contra un motor concreto y el
+driver `Any` no es introspeccionable). Devuelve además `AnyValue` opaco, sin
+tipos, y los tipos Postgres-específicos (`citext`, `uuid`, `timestamptz`,
+`bytea`) pierden su mapeo. Está pensado para herramientas genéricas, no para
+una librería con esquema fijo.
+
+Consecuencia: `PgPool` + `query!` verificados en compilación.
+
+Para dejar la puerta abierta a SQLite sin pagar el precio hoy: el acceso a
+datos va detrás de traits internos (`pub(crate) trait UserRepo`, etc.) con una
+sola implementación Postgres. Si algún día hace falta portar, la costura ya
+existe.
 
 ### Fase 1 — Migraciones
 - Las 4 tablas de arriba.
