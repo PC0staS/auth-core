@@ -136,12 +136,48 @@ existe.
 **Hecho cuando:** flujo completo leyendo el token en el log.
 
 ### Fase 6 — Endurecer
-- Rate limit en `/login` y `/forgot-password`.
+
+- **Rate limiting con `tower-governor`** (axum NO lo trae; es un layer de Tower,
+  algoritmo GCRA). Añadir a Cargo.toml:
+  `tower_governor = { version = "0.8", features = ["axum"] }`.
+
+  ```rust
+  use std::sync::Arc;
+  use tower_governor::{governor::GovernorConfigBuilder, GovernorLayer};
+
+  let login_limiter = Arc::new(
+      GovernorConfigBuilder::default()
+          .per_second(4)    // 1 token cada 250 ms (ritmo sostenido)
+          .burst_size(5)    // tolera 5 seguidos
+          .finish().unwrap(),
+  );
+
+  Router::new()
+      .route("/auth/register", post(register))
+      .route("/auth/login", post(login))
+      .route("/auth/forgot-password", post(forgot))
+      .layer(GovernorLayer { config: login_limiter.clone() })
+  ```
+
+  **Las cuatro trampas, obligatorias:**
+  - Detrás de nginx/Cloudflare, `PeerIpKeyExtractor` ve la IP del proxy y limita
+    a todos como uno → usar **`SmartIpKeyExtractor`** (lee `X-Forwarded-For` /
+    `X-Real-IP`).
+  - **Cada `GovernorConfigBuilder` nuevo crea un limitador independiente**;
+    compartir la config con `Arc` o no comparten estado.
+  - `.per_second(n)` = "1 token cada 1/n s", NO "n por segundo". El burst va
+    aparte con `.burst_size()`.
+  - El límite es **por proceso**: varias instancias = varios contadores. Para
+    límite global hace falta Redis.
+  - Alternativa sin dependencia extra: `HashMap<IP, Instant>` en `AppState`
+    (~40 líneas), con peores garantías.
+
 - Mismo error y mismo tiempo para "email no existe" y "password mal".
 - Tests con `sqlx::test`: registro duplicado, token caducado, token reutilizado.
 - `tracing` sin datos sensibles.
 
-**Hecho cuando:** ≥8 tests verdes.
+**Hecho cuando:** ≥8 tests verdes y ráfagas de login por encima del burst
+devuelven 429 con `retry-after`.
 
 ### Fase 7 — OAuth GitHub
 - Crate `oauth2`, Authorization Code + PKCE.
@@ -163,6 +199,11 @@ Copiar GitHub cambiando URLs y scopes. Ojo: GitHub puede devolver
 - **No merece crate propia**: Stripe no se abstrae bien; se copia-pega por
   proyecto. Lo único aislable son las ~80 líneas de verificación de firma +
   idempotencia del webhook.
+- **Logging**: la crate NO instala subscriber ni emite logs de acceso. El
+  binario instala `axum-request-logger::init_logging()` una sola vez y pone
+  `RequestLogger` como layer **después** del merge (afecta a todo), con
+  `into_make_service_with_connect_info::<SocketAddr>()` en el serve o el log
+  sale sin IP.
 - **Despliegue**: no es parte de esta crate. Si algún día va a Lambda:
   `cargo-lambda` + `lambda_http`, Neon con endpoint `-pooler`, pool de 1-2
   conexiones, **512 MB mínimo de RAM** (Argon2id usa 64 MB por hash).
@@ -174,3 +215,20 @@ Copiar GitHub cambiando URLs y scopes. Ojo: GitHub puede devolver
 3. Nunca inventar criptografía. `argon2` y `jsonwebtoken` hacen el trabajo.
 4. Las apps inyectan Mailer y Provisioner; la crate no sabe de SMTP ni de tablas
    ajenas.
+
+## Layers: qué pone la crate y qué no
+
+La crate **sí** aplica los layers de lo que es responsabilidad de auth, sobre sus
+propias rutas:
+
+- rate limit en `/auth/register`, `/auth/login` y `/auth/forgot-password`
+  (`tower-governor` con `SmartIpKeyExtractor`, para leer `X-Forwarded-For`
+  detrás de proxy),
+- nada más. **No** pone logger, CORS, compresión ni timeouts: eso es de la app.
+
+Recordatorio de axum: `.layer()` solo afecta a las rutas ya registradas en ese
+router cuando se llama, y el orden de ejecución va de fuera hacia dentro (los
+layers de la app corren antes que los de la crate).
+
+La crate **nunca** llama a `.with_state()` ni define `fallback`, para poder
+componerse con `merge`.
