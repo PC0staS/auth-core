@@ -1,0 +1,153 @@
+# auth-core
+
+Crate de autenticación reutilizable para proyectos con axum + Postgres.
+Aquí vive **toda** la lógica. Es una librería (`lib.rs`), no un binario.
+
+## Idea
+
+Un solo sitio donde está la auth, que distintos servicios importan. Lo que la
+crate NO hace a propósito:
+
+- No manda correos (define el trait `Mailer`, la app lo implementa).
+- No decide qué usuarios crear en OAuth (trait `UserProvisioner`).
+- No conoce planes, suscripciones ni Stripe.
+- No mete claims de negocio en el JWT (solo `sub`, `exp`, `iat`, `jti`, `typ`).
+
+## Superficie pública
+
+- `Router` — montable con `.merge()` en el router de la app.
+- `AuthUser` — extractor `FromRequestParts`; protege handlers.
+- `Config` — secreto JWT, TTLs, nombre de cookie.
+- `Mailer` / `UserProvisioner` — traits que implementa la app.
+- Migraciones SQL (embebidas con `sqlx::migrate!`).
+
+Todo lo demás va `pub(crate)`: `issue_tokens`, `rotate`, `hash_password`, etc.
+
+## Endpoints
+
+```
+POST /auth/register
+POST /auth/login
+POST /auth/refresh
+POST /auth/logout
+GET  /auth/me
+POST /auth/forgot-password
+POST /auth/reset-password
+GET  /auth/oauth/:provider
+GET  /auth/oauth/:provider/callback
+```
+
+## Modelo de tokens
+
+- **Access token**: JWT HS256, 15 min. Va en `Authorization: Bearer`.
+  No se guarda en BD — se valida por firma. No revocable.
+- **Refresh token**: string opaco de 32 bytes (OsRng → base64url).
+  Se guarda en BD como `sha256(token)`, nunca en claro.
+  Cookie `HttpOnly; Secure; SameSite=Lax`. Dura 30 días.
+- **Rotación**: cada refresh borra su fila y crea otra con el mismo `family_id`.
+  Reutilizar un token ya rotado revoca la familia entera (= robo).
+
+Por qué SHA-256 y no Argon2 en el refresh: el token ya tiene 256 bits de
+entropía real; no hay nada que adivinar, así que hashear rápido basta.
+
+## Tablas
+
+```sql
+users(id uuid pk, email citext unique, password_hash text nullable,
+      email_verified_at timestamptz, created_at)
+refresh_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
+               family_id uuid, expires_at, revoked_at)
+password_reset_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
+                      expires_at, used_at)
+oauth_accounts(id uuid pk, user_id uuid fk, provider text,
+               provider_user_id text, unique(provider, provider_user_id))
+```
+
+`password_hash` es nullable: los usuarios de OAuth no tienen contraseña.
+
+## Plan por fases
+
+### Fase 0 — Esqueleto
+- Convertir a librería: `src/lib.rs` con los módulos, `main.rs` fuera o mínimo.
+- `Cargo.toml` con: `axum`, `tokio`, `sqlx` (postgres, runtime-tokio-rustls,
+  migrate, uuid, chrono), `serde`, `serde_json`, `argon2`, `jsonwebtoken`,
+  `rand`, `sha2`, `base64`, `tracing`, `thiserror`.
+- `config.rs`, `db.rs` (pool + migraciones), `error.rs` (`AppError` →
+  `IntoResponse`), `state.rs` (`AppState`).
+
+**Hecho cuando:** `cargo build` compila y `cargo test` corre (sin tests aún).
+
+### Fase 1 — Migraciones
+- Las 4 tablas de arriba.
+- `db::migrate(&pool)` llamada al arrancar.
+
+**Hecho cuando:** levantando Postgres en local, las tablas existen.
+
+### Fase 2 — Register + login (sin tokens)
+- `register`: validar email, `argon2` hash, insert. 409 si existe.
+- `login`: buscar por email, verificar. De momento devuelve `user_id`.
+
+**Hecho cuando:** `curl` crea usuario y hace login; email duplicado → 409.
+
+### Fase 3 — JWT + extractor + me
+- `jsonwebtoken` HS256, secreto ≥32 bytes desde `Config`.
+- `login` devuelve `{access_token, expires_in}`.
+- `AuthUser` con `FromRequestParts<AppState>`.
+- `GET /auth/me` protegido.
+
+**Hecho cuando:** `/auth/me` con Bearer devuelve el usuario; sin él, 401.
+
+### Fase 4 — Refresh con rotación (la fase crítica)
+- Tabla `refresh_tokens` con `family_id`.
+- `refresh`: `sha256(cookie)` → buscar → borrar fila → crear nueva (misma family).
+- Token ya rotado → revocar toda la family.
+- `logout`: revocar la fila.
+
+**Hecho cuando:** usar dos veces el mismo refresh da 401 y mata la sesión.
+
+### Fase 5 — Reset password
+- Trait `Mailer` + impl de consola para desarrollo.
+- `forgot-password`: token de un uso, 15 min, guardado como hash.
+- `reset-password`: nuevo hash + revocar todos los refresh del usuario.
+
+**Hecho cuando:** flujo completo leyendo el token en el log.
+
+### Fase 6 — Endurecer
+- Rate limit en `/login` y `/forgot-password`.
+- Mismo error y mismo tiempo para "email no existe" y "password mal".
+- Tests con `sqlx::test`: registro duplicado, token caducado, token reutilizado.
+- `tracing` sin datos sensibles.
+
+**Hecho cuando:** ≥8 tests verdes.
+
+### Fase 7 — OAuth GitHub
+- Crate `oauth2`, Authorization Code + PKCE.
+- Tabla `oauth_accounts`.
+- Trait `UserProvisioner` para el upsert (lo implementa la app).
+- Vincular por email **solo si viene verificado**.
+
+**Hecho cuando:** login con GitHub crea usuario sin password.
+
+### Fase 8 — Google
+Copiar GitHub cambiando URLs y scopes. Ojo: GitHub puede devolver
+`email: null` → hay que pedir `/user/emails`.
+
+## Notas para más adelante (NO ahora)
+
+- **Billing**: Stripe Checkout + webhook idempotente. Los planes van en la BD
+  del servicio, consultados por handler. **Nunca en el JWT**: si el usuario
+  cambia de plan, el token viejo mentiría hasta 15 min.
+- **No merece crate propia**: Stripe no se abstrae bien; se copia-pega por
+  proyecto. Lo único aislable son las ~80 líneas de verificación de firma +
+  idempotencia del webhook.
+- **Despliegue**: no es parte de esta crate. Si algún día va a Lambda:
+  `cargo-lambda` + `lambda_http`, Neon con endpoint `-pooler`, pool de 1-2
+  conexiones, **512 MB mínimo de RAM** (Argon2id usa 64 MB por hash).
+
+## Reglas de diseño
+
+1. Claims estándar solo. Cero negocio en el JWT.
+2. Superficie pública mínima. Todo lo demás `pub(crate)`.
+3. Nunca inventar criptografía. `argon2` y `jsonwebtoken` hacen el trabajo.
+4. Las apps inyectan Mailer y Provisioner; la crate no sabe de SMTP ni de tablas
+   ajenas.
