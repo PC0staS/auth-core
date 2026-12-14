@@ -20,6 +20,8 @@ pub enum AuthError {
     UserNotFound,
     #[error("refresh token is invalid or expired")]
     InvalidRefreshToken,
+    #[error("password reset token is invalid or expired")]
+    InvalidPasswordResetToken,
 }
 
 impl From<sqlx::Error> for AuthError {

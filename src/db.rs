@@ -160,3 +160,164 @@ pub(crate) async fn rotate_refresh_token(
     tx.commit().await?;
     Ok(user_id)
 }
+
+pub(crate) async fn create_refresh_token(
+    pool: &PgPool,
+    user_id: Uuid,
+    token_hash: &[u8],
+    expires_at: OffsetDateTime,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "INSERT INTO refresh_tokens (user_id, token_hash, family_id, expires_at) VALUES ($1, $2,gen_random_uuid(), $3)",
+    ).bind(user_id).bind(token_hash).bind(expires_at).execute(pool).await?;
+    Ok(())
+}
+
+pub(crate) async fn revoke_refresh_token(
+    pool: &PgPool,
+    user_id: Uuid,
+    token_hash: &[u8],
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND token_hash = $2",
+    )
+    .bind(user_id)
+    .bind(token_hash)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn create_password_reset_token(
+    pool: &PgPool,
+    user_id: Uuid,
+    token_hash: &[u8],
+    expires_at: OffsetDateTime,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)",
+    )
+    .bind(user_id)
+    .bind(token_hash)
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn consume_password_reset_token(
+    pool: &PgPool,
+    token_hash: &[u8],
+    new_password_hash: &str,
+) -> Result<Uuid, AuthError> {
+    let mut tx = pool.begin().await?;
+
+    let stored = sqlx::query(
+        "SELECT expires_at, user_id, used_at FROM password_reset_tokens WHERE token_hash = $1 FOR UPDATE",
+    )
+    .bind(token_hash)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AuthError::InvalidPasswordResetToken)?;
+
+    let expires_at: OffsetDateTime = stored.try_get("expires_at")?;
+    let user_id: Uuid = stored.try_get("user_id")?;
+    let used_at: Option<OffsetDateTime> = stored.try_get("used_at")?;
+
+    if used_at.is_some() || expires_at <= OffsetDateTime::now_utc() {
+        tx.commit().await?;
+        return Err(AuthError::InvalidPasswordResetToken);
+    }
+
+    sqlx::query("UPDATE password_reset_tokens SET used_at = now() WHERE token_hash = $1")
+        .bind(token_hash)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+        .bind(new_password_hash)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok((user_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crypto::hash_refresh_token;
+    use time::Duration;
+
+    fn one_hour_from_now() -> OffsetDateTime {
+        OffsetDateTime::now_utc() + Duration::hours(1)
+    }
+
+    async fn live_refresh_token_count(pool: &PgPool, user_id: Uuid) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM refresh_tokens WHERE user_id = $1 AND revoked_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .expect("count should run")
+    }
+
+    #[sqlx::test]
+    async fn rotation_revokes_the_old_token_and_keeps_one_live_in_the_family(pool: PgPool) {
+        let user = create_user(&pool, "pablo", "pablo@example.com", None)
+            .await
+            .expect("user should be created");
+        let first_token_hash = hash_refresh_token("first token");
+        create_refresh_token(&pool, user.id, &first_token_hash, one_hour_from_now())
+            .await
+            .expect("refresh token should be stored");
+
+        let rotated_user_id = rotate_refresh_token(
+            &pool,
+            &first_token_hash,
+            &hash_refresh_token("second token"),
+            one_hour_from_now(),
+        )
+        .await
+        .expect("rotation should succeed");
+
+        assert_eq!(rotated_user_id, user.id);
+        assert_eq!(live_refresh_token_count(&pool, user.id).await, 1);
+    }
+
+    #[sqlx::test]
+    async fn reusing_a_rotated_token_revokes_the_whole_family(pool: PgPool) {
+        let user = create_user(&pool, "pablo", "pablo@example.com", None)
+            .await
+            .expect("user should be created");
+        let first_token_hash = hash_refresh_token("first token");
+        create_refresh_token(&pool, user.id, &first_token_hash, one_hour_from_now())
+            .await
+            .expect("refresh token should be stored");
+        rotate_refresh_token(
+            &pool,
+            &first_token_hash,
+            &hash_refresh_token("second token"),
+            one_hour_from_now(),
+        )
+        .await
+        .expect("first rotation should succeed");
+
+        let reuse_result = rotate_refresh_token(
+            &pool,
+            &first_token_hash,
+            &hash_refresh_token("third token"),
+            one_hour_from_now(),
+        )
+        .await;
+
+        assert!(reuse_result.is_err(), "reused token must be rejected");
+        assert_eq!(
+            live_refresh_token_count(&pool, user.id).await,
+            0,
+            "reuse must revoke every token in the family"
+        );
+    }
+}
