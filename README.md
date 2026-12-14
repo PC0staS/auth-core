@@ -25,14 +25,17 @@ Todo lo demás va `pub(crate)`: `issue_tokens`, `rotate`, `hash_password`, etc.
 ## Endpoints
 
 ```
-POST /auth/register
+POST /auth/register             201, sin cuerpo, sin sesión
 POST /auth/login
-POST /auth/refresh
-POST /auth/logout
-GET  /auth/me
+POST /auth/refresh              (cookie)
+POST /auth/logout               (cookie)
+GET  /auth/me                   (Bearer)
+DELETE /auth/me                 (Bearer)
 POST /auth/forgot-password
 POST /auth/reset-password
-GET  /auth/oauth/:provider
+GET  /auth/verify-email?token=  idempotente
+POST /auth/resend-verification  (Bearer, rate limited)
+GET  /auth/oauth/:provider      ← Fase 7, no existe aún
 GET  /auth/oauth/:provider/callback
 ```
 
@@ -42,7 +45,8 @@ GET  /auth/oauth/:provider/callback
   No se guarda en BD — se valida por firma. No revocable.
 - **Refresh token**: string opaco de 32 bytes (OsRng → base64url).
   Se guarda en BD como `sha256(token)`, nunca en claro.
-  Cookie `HttpOnly; Secure; SameSite=Lax`. Dura 30 días.
+  Cookie `HttpOnly; SameSite=Lax; Path=/auth; Max-Age=refresh_ttl`, y `Secure`
+  según `COOKIE_SECURE` (default `true`: falla cerrado). Dura 30 días.
 - **Rotación**: cada refresh borra su fila y crea otra con el mismo `family_id`.
   Reutilizar un token ya rotado revoca la familia entera (= robo).
 
@@ -61,6 +65,8 @@ auth.refresh_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
                     family_id uuid, expires_at, revoked_at)
 auth.password_reset_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
                            expires_at, used_at)
+auth.email_verification_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
+                               expires_at, used_at)
 auth.oauth_accounts(id uuid pk, user_id uuid fk, provider text,
                     provider_user_id text, unique(provider, provider_user_id))
 ```
@@ -249,54 +255,78 @@ componerse con `merge`.
 
 ## Dónde nos quedamos (14 dic 2026)
 
-Fase 5 (reset password) empezada: la parte de BD y cripto está lista, falta la
-capa HTTP. `cargo check` compila limpio (solo warnings de `dead_code`).
+Fases 0–6 cerradas, verificadas contra la API real (`:3003`), no solo compilando.
+`cargo test`: **25 verdes** (14 unitarios + 11 de integración en
+`tests/auth_flow.rs`, con `Router::oneshot` + `#[sqlx::test]`). `cargo check`
+sin warnings.
 
 ### Hecho
 
-- `config.rs`: `Config` es `Clone`; nuevo campo `require_verified_email`
-  (**aún sin usar**, ver deuda).
-- `error.rs`: `impl IntoResponse for AuthError` con status por variante. El
-  detalle interno (`Database`, `Migrate`, `Hash`, `InvalidToken`, `Random`) va a
-  `tracing::error!`; al cliente solo le llega "internal error".
-- `mailer.rs`: trait `Mailer` **síncrono**
-  (`fn send_password_reset(&self, email: &str, token: &str)`). La app decide si
-  lo lanza en segundo plano. No es `async` a propósito: un `impl Future` en el
-  trait lo haría no object-safe y no se podría guardar como `dyn`.
-- `state.rs`: `AppState { pool, config, mailer: Option<Arc<dyn Mailer>> }`.
-  `None` en dev → el handler loguea el token en vez de mandar correo.
-- `crypto.rs`: `issue_session(pool, user_id, cfg) -> Session` (access JWT +
-  refresh token guardado como hash en BD). `Session` **no** es `Serialize`.
-- `db.rs`: `consume_password_reset_token` revoca además todos los refresh del
-  usuario, en la misma transacción.
-- `handlers.rs`: `handle_register` y `handle_login` (con verificación dummy de
-  argon2 cuando el usuario no existe, para no filtrar emails por tiempo).
+- **Rutas**: `register` (201, **sin sesión**), `login`, `refresh`, `logout`,
+  `me` (GET/DELETE), `forgot-password`, `reset-password`, `verify-email`
+  (GET, idempotente), `resend-verification`.
+- **Tokens**: access JWT HS256 15 min; refresh opaco 32 B guardado como SHA-256,
+  rotación por `family_id`. Reuso → 401, revoca la familia y borra la cookie.
+- **Cookie del refresh**: `HttpOnly; SameSite=Lax; Path=/auth; Max-Age=refresh_ttl`
+  y `Secure` por `COOKIE_SECURE` (default **true**: falla cerrado).
+- **Errores**: `AuthError` → status por variante. Los 401 llevan
+  `WWW-Authenticate: Bearer`. "Email no existe" responde igual que "password mal".
+- **Rate limit**: `tower_governor` + `SmartIpKeyExtractor`, 4 req/s con burst 5,
+  solo en `register`, `login`, `forgot-password` y `resend-verification`, que
+  **comparten** limitador. Exige `into_make_service_with_connect_info::<SocketAddr>()`
+  en el binario (si no, 500: `UnableToExtractKey`).
+- **Cuenta deshabilitada** (`users.disabled_at`, migración 0005): 403 en `login`
+  (después de comprobar la contraseña) y dentro de `rotate_refresh_token`, que
+  además revoca la familia. El setter es de la app.
+- **Verificación de email** (`auth.email_verification_tokens`, 0006): `VERIFY_TTL`
+  24 h, enlace `GET /auth/verify-email?token=` **idempotente** (un prefetch no
+  rompe el enlace), reenvío autenticado por bearer. El gate vive en `AuthUser` y
+  es **condicional** a `require_verified_email`: cuando el flag está apagado no
+  se paga la query.
+- **Schema**: todo lo de la crate en `auth.*`; la app usa `public` (o lo que
+  quiera) sin colisiones.
+- **Admin**: fuera de la crate, en auth-service: `public.user_roles`, extractor
+  `AdminUser` (sobre `AuthUser`) y `/admin/users/{id}/disable|enable`.
+
+### Migraciones compartidas (importante)
+
+Ambos migradores escriben en `public._sqlx_migrations`, porque sqlx no permite
+cambiar el nombre de esa tabla. Consecuencias, ya aplicadas:
+
+- `db::connect` corre su migrador con **`set_ignore_missing(true)`**. Sin eso, el
+  **segundo arranque** revienta con `VersionMissing(1001)` en cuanto la app ha
+  aplicado sus propias versiones.
+- Las migraciones de la app se numeran **desde `1001`** y también con
+  `ignore_missing`.
 
 ### Pendiente, en orden
 
-Fase 5 cerrada (register, login, refresh, logout, me, forgot, reset), con tests
-de integración en `tests/auth_flow.rs` (`Router::oneshot` + `#[sqlx::test]`).
-Siguiente:
-
-1. `GovernorLayer` en register/login/forgot (Fase 6).
-2. Verificación de email (`require_verified_email` sigue sin usar).
-3. OAuth GitHub (Fase 7).
+1. **`Mailer` real en auth-service** (`ConsoleMailer`). Hoy es `mailer: None` y
+   los tokens de reset y verificación solo aparecen en el log del binario.
+2. **OAuth GitHub** (Fase 7): crate `oauth2`, Authorization Code + PKCE,
+   `UserProvisioner` para el upsert, tabla `auth.oauth_accounts`. Mantener
+   `SameSite=Lax` o el callback no recibe cookies.
+3. Google (Fase 8): igual, pidiendo `/user/emails` cuando `email: null`.
+4. Alinear el README de auth-service: arrastra ejemplos viejos
+   (`config.database_url`, `auth_core::router(state)`, puerto 9000).
 
 ### Deuda conocida (no bloquea)
 
-- `disabled_at` (migración 0005): `NULL` = activo. Se comprueba en `login`
-  (403, **después** de verificar la contraseña, para no confirmar emails) y
-  dentro de la transacción de `rotate_refresh_token`, que además revoca la
-  familia. No se comprueba en `AuthUser`: un baneado conserva su access hasta
-  15 min, pero no puede renovarlo. El setter es de la app:
-  `UPDATE users SET disabled_at = now() WHERE id = $1`.
-
-- Cookie sin `Max-Age` (dura lo que la sesión del navegador) ni `Secure`.
-  `Secure` rompe el flujo en local por http: decidir flag o fijarlo siempre.
-- El hash dummy de `login` usa `m=4096`, pero `Argon2::default()` usa `m=19456`.
-  El timing no está igualado; generarlo con los mismos parámetros.
-- `build_cookie` recibe `AppState` por valor (debería ser `&Config`).
-- `revoke_refresh_token` pide `user_id`, y `logout` solo tiene la cookie: hay que
-  buscar solo por `token_hash`.
-- `require_verified_email` irá en `AuthUser`, no en `login`: la verificación es
-  autorización, no autenticación.
+- **`ignore_missing` en la crate**: si se borra un fichero de migración por
+  error, `db::connect` ya no lo detecta.
+- **Rename pendiente**: `generate_refresh_token` / `hash_refresh_token` también
+  se usan para reset y verificación; deberían ser `generate_opaque_token` /
+  `hash_token` (6 llamadas).
+- **Hash dummy de `login`**: usa `m=4096` y `Argon2::default()` usa `m=19456`; el
+  timing no está igualado.
+- **`disabled_at` no se comprueba en `AuthUser`**: un baneado conserva su access
+  hasta 15 min, pero no puede renovarlo.
+- **`email_verified_at` no se comprueba en `login`**: el gate es de autorización
+  (`AuthUser`). Un no verificado puede loguearse y pedir reenvío; es intencional.
+- **Prefijo `__Secure-`** en el nombre de la cookie: una línea, cuando se toquen
+  cookies otra vez.
+- **Test indirecto**: que el flag apagado deje pasar a un no verificado se prueba
+  vía el test de `register` + `/auth/me`, que corre con el flag a `false`; no hay
+  un caso explícito.
+- Usuarios de prueba en la BD de desarrollo (`v…`, `w…`, `g…`); limpiar con
+  `docker compose down -v` antes de una prueba seria.
