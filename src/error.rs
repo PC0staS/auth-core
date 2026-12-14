@@ -27,6 +27,8 @@ pub enum AuthError {
     InvalidRefreshToken,
     #[error("password reset token is invalid or expired")]
     InvalidPasswordResetToken,
+    #[error("missing or malformed authorization header")]
+    MissingToken,
 }
 
 impl From<sqlx::Error> for AuthError {
@@ -49,7 +51,9 @@ impl IntoResponse for AuthError {
         let status_code = match &self {
             AuthError::EmailTaken | AuthError::UsernameTaken => axum::http::StatusCode::CONFLICT,
             AuthError::UserNotFound => axum::http::StatusCode::NOT_FOUND,
-            AuthError::UsernameOrEmailMissing => axum::http::StatusCode::BAD_REQUEST,
+            AuthError::UsernameOrEmailMissing | AuthError::MissingToken => {
+                axum::http::StatusCode::BAD_REQUEST
+            }
             AuthError::InvalidRefreshToken
             | AuthError::InvalidPasswordResetToken
             | AuthError::InvalidToken(_) => axum::http::StatusCode::UNAUTHORIZED,
@@ -81,6 +85,10 @@ impl IntoResponse for AuthError {
             AuthError::Random => {
                 tracing::error!("OS random source failed");
                 "internal error".to_string()
+            }
+            AuthError::MissingToken => {
+                tracing::debug!("missing or malformed authorization header");
+                "missing or malformed authorization header".to_string()
             }
             other => other.to_string(),
         };

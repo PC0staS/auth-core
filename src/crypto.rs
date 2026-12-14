@@ -96,6 +96,8 @@ mod tests {
             Duration::seconds(3600),
             String::from("refresh_token"),
             false,
+            false,
+            "/auth".to_string(),
         )
         .expect("test config should be valid")
     }

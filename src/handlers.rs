@@ -1,24 +1,42 @@
-use axum::{Json, extract::State, http::header, response::IntoResponse};
+use axum::{
+    Json,
+    extract::State,
+    http::StatusCode,
+    response::{IntoResponse, Response},
+};
+use axum_extra::extract::{
+    CookieJar,
+    cookie::{Cookie, SameSite},
+};
 
 use crate::{
+    config::Config,
     crypto, db,
     error::AuthError,
-    models::{SessionResponse, UserCreateRequest, UserLoginRequest},
+    models::{AuthUser, SessionResponse, UserCreateRequest, UserLoginRequest, UserResponse},
     state::AppState,
 };
 
-fn build_cookie(state: AppState, session: &crate::models::Session) -> String {
-    let cookie = format!(
-        "{}={}; HttpOnly; Path=/; SameSite=Lax",
-        state.config.cookie_name, session.refresh_token
-    );
-    cookie
+fn refresh_cookie(config: &Config, token: &str) -> Cookie<'static> {
+    Cookie::build((config.cookie_name.clone(), token.to_string()))
+        .path(config.cookie_path.clone())
+        .http_only(true)
+        .secure(config.cookie_secure)
+        .same_site(SameSite::Lax)
+        .max_age(config.refresh_ttl)
+        .build()
+}
+
+fn dead_cookie(config: &Config) -> Cookie<'static> {
+    Cookie::build(config.cookie_name.clone())
+        .path(config.cookie_path.clone())
+        .build()
 }
 
 pub async fn handle_register(
     State(state): State<AppState>,
     Json(payload): Json<UserCreateRequest>,
-) -> Result<impl IntoResponse, AuthError> {
+) -> Result<(CookieJar, Json<SessionResponse>), AuthError> {
     let hashed_password = crypto::hash_password(&payload.password)?;
 
     let user = db::create_user(
@@ -31,17 +49,14 @@ pub async fn handle_register(
 
     let session = crypto::issue_session(&state.pool, user.id, &state.config).await?;
 
-    let cookie = build_cookie(state, &session);
-    Ok((
-        [(header::SET_COOKIE, cookie)],
-        Json(SessionResponse::from(session)),
-    ))
+    let jar = CookieJar::new().add(refresh_cookie(&state.config, &session.refresh_token));
+    Ok((jar, Json(SessionResponse::from(session))))
 }
 
 pub async fn handle_login(
     State(state): State<AppState>,
     Json(payload): Json<UserLoginRequest>,
-) -> Result<impl IntoResponse, AuthError> {
+) -> Result<(CookieJar, Json<SessionResponse>), AuthError> {
     if payload.username.is_none() && payload.email.is_none() {
         return Err(AuthError::UsernameOrEmailMissing);
     }
@@ -65,11 +80,8 @@ pub async fn handle_login(
 
         let session = crypto::issue_session(&state.pool, user.id, &state.config).await?;
 
-        let cookie = build_cookie(state, &session);
-        Ok((
-            [(header::SET_COOKIE, cookie)],
-            Json(SessionResponse::from(session)),
-        ))
+        let jar = CookieJar::new().add(refresh_cookie(&state.config, &session.refresh_token));
+        Ok((jar, Json(SessionResponse::from(session))))
     } else {
         crypto::verify_password(
             &payload.password,
@@ -77,4 +89,81 @@ pub async fn handle_login(
         ); // Dummy verification to mitigate timing attacks
         return Err(AuthError::UserNotFound);
     }
+}
+
+pub async fn handle_me(
+    State(state): State<AppState>,
+    AuthUser { user_id }: AuthUser,
+) -> Result<Json<UserResponse>, AuthError> {
+    let user = db::find_user_by_id(&state.pool, user_id)
+        .await?
+        .ok_or(AuthError::UserNotFound)?;
+
+    Ok(Json(user.into()))
+}
+
+pub async fn handle_refresh(State(state): State<AppState>, jar: CookieJar) -> Response {
+    match rotate_session(&state, &jar).await {
+        Ok((new_token, body)) => (
+            jar.add(refresh_cookie(&state.config, &new_token)),
+            Json(body),
+        )
+            .into_response(),
+        // Revoked or reused: the cookie is dead, drop it so the client stops retrying.
+        Err(AuthError::InvalidRefreshToken) => (
+            jar.remove(dead_cookie(&state.config)),
+            AuthError::InvalidRefreshToken,
+        )
+            .into_response(),
+        // Transient failure: do NOT sign the user out for a DB hiccup.
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn rotate_session(
+    state: &AppState,
+    jar: &CookieJar,
+) -> Result<(String, SessionResponse), AuthError> {
+    let presented = jar
+        .get(&state.config.cookie_name)
+        .map(|c| c.value().to_owned())
+        .ok_or(AuthError::InvalidRefreshToken)?;
+
+    let new_token = crypto::generate_refresh_token()?;
+    let user_id = db::rotate_refresh_token(
+        &state.pool,
+        &crypto::hash_refresh_token(&presented),
+        &crypto::hash_refresh_token(&new_token),
+        time::OffsetDateTime::now_utc() + state.config.refresh_ttl,
+    )
+    .await?;
+
+    let body = SessionResponse {
+        access_token: crypto::issue_access(user_id, &state.config)?,
+        expires_in: state.config.access_ttl.whole_seconds(),
+    };
+    Ok((new_token, body))
+}
+
+pub async fn handle_logout(
+    State(state): State<AppState>,
+    jar: CookieJar,
+) -> Result<(CookieJar, StatusCode), AuthError> {
+    if let Some(token) = jar
+        .get(&state.config.cookie_name)
+        .map(|c| c.value().to_owned())
+    {
+        // If it doesn't exist, nothing to revoke: logout stays idempotent.
+        db::revoke_refresh_token(&state.pool, &crypto::hash_refresh_token(&token)).await?;
+    }
+    let jar = jar.remove(dead_cookie(&state.config));
+    Ok((jar, StatusCode::NO_CONTENT))
+}
+
+pub async fn handle_delete_account(
+    State(state): State<AppState>,
+    AuthUser { user_id }: AuthUser,
+) -> Result<StatusCode, AuthError> {
+    db::delete_user(&state.pool, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

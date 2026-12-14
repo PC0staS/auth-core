@@ -175,16 +175,12 @@ pub(crate) async fn create_refresh_token(
 
 pub(crate) async fn revoke_refresh_token(
     pool: &PgPool,
-    user_id: Uuid,
     token_hash: &[u8],
 ) -> Result<(), AuthError> {
-    sqlx::query(
-        "UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND token_hash = $2",
-    )
-    .bind(user_id)
-    .bind(token_hash)
-    .execute(pool)
-    .await?;
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1")
+        .bind(token_hash)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

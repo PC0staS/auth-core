@@ -2,6 +2,7 @@ pub mod config;
 pub mod crypto;
 pub mod db;
 pub mod error;
+pub mod extract;
 pub mod handlers;
 pub mod mailer;
 pub mod models;

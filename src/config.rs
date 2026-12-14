@@ -4,7 +4,9 @@ pub struct Config {
     pub(crate) access_ttl: time::Duration,   // Time-to-live for access tokens
     pub(crate) refresh_ttl: time::Duration,  // Time-to-live for refresh tokens
     pub(crate) cookie_name: String,          // Name of the cookie to store the refresh token
+    pub(crate) cookie_secure: bool,          // Whether the cookie should be marked as secure
     pub(crate) require_verified_email: bool, // Whether to require email verification for login
+    pub(crate) cookie_path: String,          // endpoint path for authentication cookies
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -26,12 +28,15 @@ impl Config {
         access_ttl: impl Into<time::Duration>,
         refresh_ttl: impl Into<time::Duration>,
         cookie_name: impl Into<String>,
+        cookie_secure: bool,
         require_verified_email: bool,
+        cookie_path: impl Into<String>,
     ) -> Result<Self, ConfigError> {
         let jwt_secret = secret.into();
         let access_ttl = access_ttl.into();
         let refresh_ttl = refresh_ttl.into();
         let cookie_name = cookie_name.into();
+        let cookie_path = cookie_path.into();
 
         if jwt_secret.len() < 32 {
             return Err(ConfigError::SecretTooShort);
@@ -48,7 +53,9 @@ impl Config {
             access_ttl,
             refresh_ttl,
             cookie_name,
+            cookie_secure,
             require_verified_email,
+            cookie_path,
         })
     }
 
@@ -70,12 +77,18 @@ impl Config {
         let require_verified_email = std::env::var("REQUIRE_VERIFIED_EMAIL")
             .map(|v| v == "true")
             .unwrap_or(false);
+        let cookie_secure = std::env::var("COOKIE_SECURE")
+            .map(|v| v == "true")
+            .unwrap_or(true);
+        let cookie_path = std::env::var("COOKIE_PATH").unwrap_or_else(|_| "/auth".to_string());
         Self::new(
             secret,
             access_ttl,
             refresh_ttl,
             cookie_name,
+            cookie_secure,
             require_verified_email,
+            cookie_path,
         )
     }
 }
@@ -92,6 +105,8 @@ mod tests {
             Duration::seconds(refresh_seconds),
             String::from("refresh_token"),
             false,
+            false,
+            "/auth".to_string(),
         )
     }
 
@@ -104,6 +119,8 @@ mod tests {
             Duration::seconds(3600),
             String::from("refresh_token"),
             false,
+            false,
+            "/auth".to_string(),
         );
         assert!(matches!(result, Err(ConfigError::SecretTooShort)));
     }
@@ -122,6 +139,8 @@ mod tests {
             Duration::seconds(3600),
             String::new(),
             false,
+            false,
+            "/auth".to_string(),
         );
         assert!(matches!(result, Err(ConfigError::EmptyCookieName)));
     }
