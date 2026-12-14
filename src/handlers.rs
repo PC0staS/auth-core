@@ -36,7 +36,7 @@ fn dead_cookie(config: &Config) -> Cookie<'static> {
 pub async fn handle_register(
     State(state): State<AppState>,
     Json(payload): Json<UserCreateRequest>,
-) -> Result<(CookieJar, Json<SessionResponse>), AuthError> {
+) -> Result<(impl IntoResponse), AuthError> {
     let hashed_password = crypto::hash_password(&payload.password)?;
 
     let user = db::create_user(
@@ -50,7 +50,11 @@ pub async fn handle_register(
     let session = crypto::issue_session(&state.pool, user.id, &state.config).await?;
 
     let jar = CookieJar::new().add(refresh_cookie(&state.config, &session.refresh_token));
-    Ok((jar, Json(SessionResponse::from(session))))
+    Ok((
+        StatusCode::CREATED,
+        jar,
+        Json(SessionResponse::from(session)),
+    ))
 }
 
 pub async fn handle_login(

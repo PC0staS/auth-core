@@ -51,11 +51,10 @@ impl IntoResponse for AuthError {
         let status_code = match &self {
             AuthError::EmailTaken | AuthError::UsernameTaken => axum::http::StatusCode::CONFLICT,
             AuthError::UserNotFound => axum::http::StatusCode::NOT_FOUND,
-            AuthError::UsernameOrEmailMissing | AuthError::MissingToken => {
-                axum::http::StatusCode::BAD_REQUEST
-            }
+            AuthError::UsernameOrEmailMissing => axum::http::StatusCode::BAD_REQUEST,
             AuthError::InvalidRefreshToken
             | AuthError::InvalidPasswordResetToken
+            | AuthError::MissingToken
             | AuthError::InvalidToken(_) => axum::http::StatusCode::UNAUTHORIZED,
             AuthError::EmailNotVerified => axum::http::StatusCode::FORBIDDEN,
             AuthError::Hash(_)
@@ -93,6 +92,13 @@ impl IntoResponse for AuthError {
             other => other.to_string(),
         };
 
-        (status_code, body).into_response()
+        let mut response = (status_code, body).into_response();
+        if status_code == axum::http::StatusCode::UNAUTHORIZED {
+            response.headers_mut().insert(
+                axum::http::header::WWW_AUTHENTICATE,
+                axum::http::HeaderValue::from_static("Bearer"),
+            );
+        }
+        response
     }
 }
