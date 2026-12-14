@@ -21,7 +21,7 @@ use crate::{
     extract::user_id_from_bearer,
     models::{
         AuthUser, ForgotPasswordRequest, OAuthCallbackQuery, ResetPasswordRequest, SessionResponse,
-        UserCreateRequest, UserLoginRequest, UserResponse, VerifyEmailQuery,
+        UserCreateRequest, UserLoginRequest, UserResponse, UserUpdateRequest, VerifyEmailQuery,
     },
     oauth::{ExternalProfile, Provider, ProviderSettings},
     state::AppState,
@@ -79,6 +79,28 @@ pub async fn handle_register(
 
     // No session here: a session is what you get for proving you can log in.
     Ok(StatusCode::CREATED)
+}
+
+pub async fn handle_edit_account(
+    State(state): State<AppState>,
+    AuthUser { user_id }: AuthUser,
+    Json(payload): Json<UserUpdateRequest>,
+) -> Result<StatusCode, AuthError> {
+    let hashed_password = match payload.password.as_deref() {
+        Some(password) => Some(crypto::hash_password(password)?),
+        None => None,
+    };
+
+    db::update_user(
+        &state.pool,
+        user_id,
+        payload.username.as_deref(),
+        payload.email.as_deref(),
+        hashed_password.as_deref(),
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn handle_verify_email(

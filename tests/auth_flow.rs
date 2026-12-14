@@ -706,3 +706,59 @@ async fn oauth_authorize_redirects_to_google(pool: PgPool) {
     assert!(location.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
     assert!(location.contains("code_challenge_method=S256"));
 }
+
+fn put_bearer_json(uri: &str, access: &str, body: &Value) -> Request<Body> {
+    Request::builder()
+        .method("PUT")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request should build")
+}
+
+#[sqlx::test]
+async fn put_me_updates_only_the_fields_provided(pool: PgPool) {
+    register_and_login(&pool).await;
+    let app = app(pool);
+    let access = access_token(app.clone()).await;
+
+    let updated = app
+        .clone()
+        .oneshot(put_bearer_json(
+            "/auth/me",
+            &access,
+            &json!({ "username": "renamed" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(updated.status(), StatusCode::NO_CONTENT);
+
+    let me = body_json(app.clone().oneshot(me_request(&access)).await.unwrap()).await;
+    assert_eq!(me["username"], "renamed");
+    assert_eq!(me["email"], EMAIL, "an omitted email must stay unchanged");
+
+    assert_eq!(
+        app.clone()
+            .oneshot(post(
+                "/auth/login",
+                &json!({ "email": EMAIL, "password": PASSWORD })
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK,
+        "an omitted password must not change it"
+    );
+    assert_ne!(
+        app.oneshot(post(
+            "/auth/login",
+            &json!({ "email": EMAIL, "password": "" })
+        ))
+        .await
+        .unwrap()
+        .status(),
+        StatusCode::OK,
+        "the password must not be blanked to an empty string"
+    );
+}

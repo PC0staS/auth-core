@@ -42,7 +42,9 @@ pub fn router() -> Router<AppState> {
     Router::new()
         .route(
             "/auth/me",
-            get(handlers::handle_me).delete(handlers::handle_delete_account),
+            get(handlers::handle_me)
+                .delete(handlers::handle_delete_account)
+                .put(handlers::handle_edit_account),
         )
         .route("/auth/logout", post(handlers::handle_logout))
         .route("/auth/refresh", post(handlers::handle_refresh))

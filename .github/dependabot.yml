@@ -1,0 +1,14 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "daily"
+    commit-message:
+      prefix: "deps"
+    groups:
+      # One PR for the routine minor/patch bumps; majors still come separately.
+      patch-and-minor:
+        update-types:
+          - "minor"
+          - "patch"

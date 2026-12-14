@@ -86,16 +86,26 @@ pub async fn update_user_email_verified_at(
     Ok(())
 }
 
-pub async fn update_user_password_hash(
+pub async fn update_user(
     pool: &PgPool,
     user_id: sqlx::types::Uuid,
-    password_hash: &str,
+    username: Option<&str>,
+    email: Option<&str>,
+    password_hash: Option<&str>,
 ) -> Result<(), AuthError> {
-    sqlx::query("UPDATE auth.users SET password_hash = $1 WHERE id = $2")
-        .bind(password_hash)
-        .bind(user_id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        "UPDATE auth.users
+         SET username = COALESCE($1::text, username),
+             email = COALESCE($2::text, email),
+             password_hash = COALESCE($3::text, password_hash)
+         WHERE id = $4",
+    )
+    .bind(username)
+    .bind(email)
+    .bind(password_hash)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
 
     Ok(())
 }
