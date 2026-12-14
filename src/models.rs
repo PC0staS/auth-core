@@ -49,13 +49,14 @@ pub struct UserCreateRequest {
     pub password: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserLoginRequest {
     pub username: Option<String>,
     pub email: Option<String>,
     pub password: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub struct Session {
     pub access_token: String,
     pub expires_in: i64,

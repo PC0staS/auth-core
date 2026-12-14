@@ -232,3 +232,47 @@ layers de la app corren antes que los de la crate).
 
 La crate **nunca** llama a `.with_state()` ni define `fallback`, para poder
 componerse con `merge`.
+
+## Dónde nos quedamos (14 dic 2026)
+
+Fase 5 (reset password) empezada: la parte de BD y cripto está lista, falta la
+capa HTTP. `cargo check` compila limpio (solo warnings de `dead_code`).
+
+### Hecho
+
+- `config.rs`: `Config` es `Clone`; nuevo campo `require_verified_email`
+  (**aún sin usar**, ver deuda).
+- `error.rs`: `impl IntoResponse for AuthError` con status por variante. El
+  detalle interno (`Database`, `Migrate`, `Hash`, `InvalidToken`, `Random`) va a
+  `tracing::error!`; al cliente solo le llega "internal error".
+- `mailer.rs`: trait `Mailer` **síncrono**
+  (`fn send_password_reset(&self, email: &str, token: &str)`). La app decide si
+  lo lanza en segundo plano. No es `async` a propósito: un `impl Future` en el
+  trait lo haría no object-safe y no se podría guardar como `dyn`.
+- `state.rs`: `AppState { pool, config, mailer: Option<Arc<dyn Mailer>> }`.
+  `None` en dev → el handler loguea el token en vez de mandar correo.
+- `crypto.rs`: `issue_session(pool, user_id, cfg) -> Session` (access JWT +
+  refresh token guardado como hash en BD). `Session` **no** es `Serialize`.
+- `db.rs`: `consume_password_reset_token` revoca además todos los refresh del
+  usuario, en la misma transacción.
+- `handlers.rs`: `handle_register` y `handle_login` (con verificación dummy de
+  argon2 cuando el usuario no existe, para no filtrar emails por tiempo).
+
+### Pendiente, en orden
+
+1. Extractor `AuthUser` (`FromRequestParts<AppState>`) y `handle_me`.
+2. `handle_refresh` (`rotate_refresh_token` + nueva cookie) y `handle_logout`.
+3. `handle_forgot_password` y `handle_reset_password`.
+4. `routes.rs`: `pub fn router() -> Router<AppState>`. Sin `.with_state()`.
+
+### Deuda conocida (no bloquea)
+
+- Cookie sin `Max-Age` (dura lo que la sesión del navegador) ni `Secure`.
+  `Secure` rompe el flujo en local por http: decidir flag o fijarlo siempre.
+- El hash dummy de `login` usa `m=4096`, pero `Argon2::default()` usa `m=19456`.
+  El timing no está igualado; generarlo con los mismos parámetros.
+- `build_cookie` recibe `AppState` por valor (debería ser `&Config`).
+- `revoke_refresh_token` pide `user_id`, y `logout` solo tiene la cookie: hay que
+  buscar solo por `token_hash`.
+- `require_verified_email` irá en `AuthUser`, no en `login`: la verificación es
+  autorización, no autenticación.

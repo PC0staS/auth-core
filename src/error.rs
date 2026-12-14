@@ -19,6 +19,8 @@ pub enum AuthError {
     Random,
     #[error("user not found")]
     UserNotFound,
+    #[error("username or email missing")]
+    UsernameOrEmailMissing,
     #[error("email not verified")]
     EmailNotVerified,
     #[error("refresh token is invalid or expired")]
@@ -44,14 +46,45 @@ impl From<sqlx::Error> for AuthError {
 
 impl IntoResponse for AuthError {
     fn into_response(self) -> axum::response::Response {
-        let status_code = match self {
+        let status_code = match &self {
             AuthError::EmailTaken | AuthError::UsernameTaken => axum::http::StatusCode::CONFLICT,
             AuthError::UserNotFound => axum::http::StatusCode::NOT_FOUND,
-            AuthError::InvalidRefreshToken | AuthError::InvalidPasswordResetToken => {
-                axum::http::StatusCode::UNAUTHORIZED
-            }
-            _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            AuthError::UsernameOrEmailMissing => axum::http::StatusCode::BAD_REQUEST,
+            AuthError::InvalidRefreshToken
+            | AuthError::InvalidPasswordResetToken
+            | AuthError::InvalidToken(_) => axum::http::StatusCode::UNAUTHORIZED,
+            AuthError::EmailNotVerified => axum::http::StatusCode::FORBIDDEN,
+            AuthError::Hash(_)
+            | AuthError::Database(_)
+            | AuthError::Migrate(_)
+            | AuthError::Random => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         };
-        (status_code, self.to_string()).into_response()
+
+        // Internal detail stays in the server log; the client gets a generic message.
+        let body = match &self {
+            AuthError::Hash(e) => {
+                tracing::error!(error = %e, "password hashing failed");
+                "internal error".to_string()
+            }
+            AuthError::Database(e) => {
+                tracing::error!(error = %e, "database error");
+                "internal error".to_string()
+            }
+            AuthError::Migrate(e) => {
+                tracing::error!(error = %e, "migration error");
+                "internal error".to_string()
+            }
+            AuthError::InvalidToken(e) => {
+                tracing::debug!(error = %e, "invalid access token");
+                "invalid token".to_string()
+            }
+            AuthError::Random => {
+                tracing::error!("OS random source failed");
+                "internal error".to_string()
+            }
+            other => other.to_string(),
+        };
+
+        (status_code, body).into_response()
     }
 }

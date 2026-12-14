@@ -7,6 +7,14 @@ use crate::{
     state::AppState,
 };
 
+fn build_cookie(state: AppState, session: &crate::models::Session) -> String {
+    let cookie = format!(
+        "{}={}; HttpOnly; Path=/; SameSite=Lax",
+        state.config.cookie_name, session.refresh_token
+    );
+    cookie
+}
+
 pub async fn handle_register(
     State(state): State<AppState>,
     Json(payload): Json<UserCreateRequest>,
@@ -23,10 +31,7 @@ pub async fn handle_register(
 
     let session = crypto::issue_session(&state.pool, user.id, &state.config).await?;
 
-    let cookie = format!(
-        "{}={}; HttpOnly; Path=/; SameSite=Lax",
-        state.config.cookie_name, session.refresh_token
-    );
+    let cookie = build_cookie(state, &session);
     Ok((
         [(header::SET_COOKIE, cookie)],
         Json(SessionResponse::from(session)),
@@ -38,7 +43,7 @@ pub async fn handle_login(
     Json(payload): Json<UserLoginRequest>,
 ) -> Result<impl IntoResponse, AuthError> {
     if payload.username.is_none() && payload.email.is_none() {
-        return Err(AuthError::UserNotFound);
+        return Err(AuthError::UsernameOrEmailMissing);
     }
 
     let user = if let Some(username) = payload.username {
@@ -50,10 +55,6 @@ pub async fn handle_login(
     };
 
     if let Some(user) = user {
-        if state.config.require_verified_email && user.email_verified_at.is_none() {
-            return Err(AuthError::EmailNotVerified);
-        }
-
         if let Some(ref password_hash) = user.password_hash {
             if !crypto::verify_password(&payload.password, password_hash) {
                 return Err(AuthError::UserNotFound);
@@ -64,15 +65,16 @@ pub async fn handle_login(
 
         let session = crypto::issue_session(&state.pool, user.id, &state.config).await?;
 
-        let cookie = format!(
-            "{}={}; HttpOnly; Path=/; SameSite=Lax",
-            state.config.cookie_name, session.refresh_token
-        );
+        let cookie = build_cookie(state, &session);
         Ok((
             [(header::SET_COOKIE, cookie)],
             Json(SessionResponse::from(session)),
         ))
     } else {
+        crypto::verify_password(
+            &payload.password,
+            "$argon2id$v=19$m=4096,t=3,p=1$MTIzNDU2Nzg5MDEyMzQ1Ng$MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+        ); // Dummy verification to mitigate timing attacks
         return Err(AuthError::UserNotFound);
     }
 }
