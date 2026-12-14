@@ -231,6 +231,12 @@ propias rutas:
   detrás de proxy),
 - nada más. **No** pone logger, CORS, compresión ni timeouts: eso es de la app.
 
+Consecuencia obligatoria: el binario debe servir con
+`into_make_service_with_connect_info::<SocketAddr>()`. Sin eso, una petición sin
+`X-Forwarded-For` no tiene IP que extraer y el layer responde **500**. Y si el
+servicio está expuesto directamente a internet, `SmartIpKeyExtractor` se puede
+saltar enviando ese header: solo es fiable detrás de un proxy que lo sobrescriba.
+
 Recordatorio de axum: `.layer()` solo afecta a las rutas ya registradas en ese
 router cuando se llama, y el orden de ejecución va de fuera hacia dentro (los
 layers de la app corren antes que los de la crate).

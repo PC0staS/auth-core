@@ -2,13 +2,35 @@ use axum::{
     Router,
     routing::{get, post},
 };
+use tower_governor::{
+    GovernorLayer, governor::GovernorConfigBuilder, key_extractor::SmartIpKeyExtractor,
+};
 
 use crate::{handlers, state::AppState};
 
 pub fn router() -> Router<AppState> {
-    Router::new()
+    // 1 token every 250 ms, 5 in a burst. Each call to `router()` builds its own
+    // limiter, so the counter is per router instance (and per process).
+    let mut config = GovernorConfigBuilder::default();
+    config.per_second(4).burst_size(5);
+    let mut config = config.key_extractor(SmartIpKeyExtractor);
+    let governor = GovernorLayer::new(
+        config
+            .finish()
+            .expect("static governor configuration is valid"),
+    );
+
+    // Endpoints where guessing, or generating emails, is the attack.
+    let throttled = Router::new()
         .route("/auth/register", post(handlers::handle_register))
         .route("/auth/login", post(handlers::handle_login))
+        .route(
+            "/auth/forgot-password",
+            post(handlers::handle_forgot_password),
+        )
+        .layer(governor);
+
+    Router::new()
         .route(
             "/auth/me",
             get(handlers::handle_me).delete(handlers::handle_delete_account),
@@ -16,11 +38,8 @@ pub fn router() -> Router<AppState> {
         .route("/auth/logout", post(handlers::handle_logout))
         .route("/auth/refresh", post(handlers::handle_refresh))
         .route(
-            "/auth/forgot-password",
-            post(handlers::handle_forgot_password),
-        )
-        .route(
             "/auth/reset-password",
             post(handlers::handle_reset_password),
         )
+        .merge(throttled)
 }

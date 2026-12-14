@@ -65,6 +65,8 @@ fn post(uri: &str, body: &Value) -> Request<Body> {
     Request::builder()
         .method("POST")
         .uri(uri)
+        // Present so SmartIpKeyExtractor has a key without ConnectInfo.
+        .header("x-forwarded-for", "203.0.113.7")
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
         .expect("request should build")
@@ -206,6 +208,44 @@ async fn disabled_account_cannot_log_in(pool: PgPool) {
         .unwrap();
 
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test]
+async fn bursts_above_the_limit_get_429_with_retry_after(pool: PgPool) {
+    // A single router, so every request hits the same limiter.
+    let app = app(pool);
+
+    let mut throttled = None;
+    for _ in 0..10 {
+        let response = app
+            .clone()
+            .oneshot(post(
+                "/auth/forgot-password",
+                &json!({ "email": "nadie@example.com" }),
+            ))
+            .await
+            .unwrap();
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            throttled = Some(response);
+            break;
+        }
+    }
+
+    let response = throttled.expect("a burst above the limit must be throttled");
+    assert!(
+        response.headers().contains_key("retry-after"),
+        "429 must tell the client how long to wait"
+    );
+
+    // Same limiter instance: login is behind it too, not just forgot-password.
+    let login = app
+        .oneshot(post(
+            "/auth/login",
+            &json!({ "email": "nadie@example.com", "password": "x" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(login.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 #[sqlx::test]
