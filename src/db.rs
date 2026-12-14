@@ -4,11 +4,15 @@ use uuid::Uuid;
 
 use crate::{error::AuthError, models::User};
 
-static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
-
 pub async fn connect(url: &str) -> Result<PgPool, AuthError> {
     let pool = PgPoolOptions::new().max_connections(5).connect(url).await?;
-    MIGRATOR.run(&pool).await?;
+
+    // The host app shares `_sqlx_migrations` with us, so it will have versions we
+    // don't know (1001+). Without this, the second start fails with VersionMissing.
+    let mut migrator = sqlx::migrate!("./migrations");
+    migrator.set_ignore_missing(true);
+    migrator.run(&pool).await?;
+
     Ok(pool)
 }
 
