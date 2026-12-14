@@ -1,0 +1,292 @@
+use std::sync::{Arc, Mutex};
+
+use auth_core::{config::Config, mailer::Mailer, routes::router, state::AppState};
+use axum::{
+    Router,
+    body::{Body, to_bytes},
+    http::{Request, StatusCode, header},
+    response::Response,
+};
+use serde_json::{Value, json};
+use sqlx::PgPool;
+use time::Duration;
+use tower::ServiceExt;
+
+const EMAIL: &str = "pablo@example.com";
+const PASSWORD: &str = "Secreta123!";
+
+#[derive(Default)]
+struct CapturingMailer(Mutex<Option<String>>);
+
+impl Mailer for CapturingMailer {
+    fn send_password_reset(&self, _email: &str, token: &str) {
+        *self.0.lock().unwrap() = Some(token.to_string());
+    }
+}
+
+impl CapturingMailer {
+    fn last_token(&self) -> String {
+        self.0
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the mailer should have received a token")
+    }
+}
+
+fn app_with(pool: PgPool, mailer: Option<Arc<dyn Mailer>>) -> Router {
+    let config = Config::new(
+        vec![7u8; 32],
+        Duration::minutes(15),
+        Duration::days(30),
+        "refresh_token",
+        false,
+        false,
+        "/auth",
+    )
+    .expect("test config should be valid");
+
+    router().with_state(AppState {
+        pool,
+        config,
+        mailer,
+    })
+}
+
+fn app(pool: PgPool) -> Router {
+    app_with(pool, None)
+}
+
+fn credentials() -> Value {
+    json!({ "username": "pablo", "email": EMAIL, "password": PASSWORD })
+}
+
+fn post(uri: &str, body: &Value) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .expect("request should build")
+}
+
+fn refresh_with(cookie: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri("/auth/refresh")
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .expect("request should build")
+}
+
+/// `name=value` de la primera cabecera `Set-Cookie`, sin atributos.
+fn refresh_cookie(response: &Response) -> String {
+    response
+        .headers()
+        .get(header::SET_COOKIE)
+        .expect("response should set a cookie")
+        .to_str()
+        .expect("cookie should be ascii")
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+async fn body_json(response: Response) -> Value {
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    serde_json::from_slice(&bytes).expect("body should be json")
+}
+
+async fn register(pool: &PgPool) -> Response {
+    app(pool.clone())
+        .oneshot(post("/auth/register", &credentials()))
+        .await
+        .expect("router should answer")
+}
+
+#[sqlx::test]
+async fn register_returns_201_and_me_returns_the_user(pool: PgPool) {
+    let response = register(&pool).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let access_token = body_json(response).await["access_token"]
+        .as_str()
+        .expect("access token should be a string")
+        .to_string();
+
+    let me = app(pool)
+        .oneshot(
+            Request::builder()
+                .uri("/auth/me")
+                .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(me.status(), StatusCode::OK);
+    let user = body_json(me).await;
+    assert_eq!(user["email"], EMAIL);
+    assert!(user.get("password_hash").is_none());
+}
+
+#[sqlx::test]
+async fn me_without_a_bearer_token_is_401_and_advertises_bearer(pool: PgPool) {
+    let response = app(pool)
+        .oneshot(
+            Request::builder()
+                .uri("/auth/me")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.headers().get(header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer"
+    );
+}
+
+#[sqlx::test]
+async fn reusing_a_rotated_refresh_token_revokes_the_family(pool: PgPool) {
+    let first = refresh_cookie(&register(&pool).await);
+
+    let rotated = app(pool.clone())
+        .oneshot(refresh_with(&first))
+        .await
+        .unwrap();
+    assert_eq!(rotated.status(), StatusCode::OK);
+    let second = refresh_cookie(&rotated);
+    assert_ne!(first, second, "rotation must issue a new token");
+
+    let reused = app(pool.clone())
+        .oneshot(refresh_with(&first))
+        .await
+        .unwrap();
+    assert_eq!(reused.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        reused
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"),
+        "reuse must clear the dead cookie"
+    );
+
+    let after_reuse = app(pool).oneshot(refresh_with(&second)).await.unwrap();
+    assert_eq!(
+        after_reuse.status(),
+        StatusCode::UNAUTHORIZED,
+        "the whole family must be dead, not just the reused token"
+    );
+}
+
+#[sqlx::test]
+async fn disabled_account_cannot_log_in(pool: PgPool) {
+    assert_eq!(register(&pool).await.status(), StatusCode::CREATED);
+
+    sqlx::query("UPDATE users SET disabled_at = now() WHERE lower(email) = lower($1)")
+        .bind(EMAIL)
+        .execute(&pool)
+        .await
+        .expect("user should be disabled");
+
+    let response = app(pool)
+        .oneshot(post(
+            "/auth/login",
+            &json!({ "email": EMAIL, "password": PASSWORD }),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test]
+async fn forgot_password_mails_an_unknown_address_nothing(pool: PgPool) {
+    let mailer = Arc::new(CapturingMailer::default());
+
+    let response = app_with(pool, Some(mailer.clone()))
+        .oneshot(post(
+            "/auth/forgot-password",
+            &json!({ "email": "nadie@example.com" }),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "same response whether the email exists or not"
+    );
+    assert!(mailer.0.lock().unwrap().is_none(), "no token for ghosts");
+}
+
+#[sqlx::test]
+async fn reset_password_replaces_the_hash_and_kills_existing_sessions(pool: PgPool) {
+    let cookie = refresh_cookie(&register(&pool).await);
+    let mailer = Arc::new(CapturingMailer::default());
+
+    let forgot = app_with(pool.clone(), Some(mailer.clone()))
+        .oneshot(post("/auth/forgot-password", &json!({ "email": EMAIL })))
+        .await
+        .unwrap();
+    assert_eq!(forgot.status(), StatusCode::NO_CONTENT);
+    let token = mailer.last_token();
+
+    let reset = app(pool.clone())
+        .oneshot(post(
+            "/auth/reset-password",
+            &json!({ "token": token, "password": "NuevaSecreta456!" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reset.status(), StatusCode::NO_CONTENT);
+
+    let old_session = app(pool.clone())
+        .oneshot(refresh_with(&cookie))
+        .await
+        .unwrap();
+    assert_eq!(
+        old_session.status(),
+        StatusCode::UNAUTHORIZED,
+        "resetting the password must revoke every refresh token"
+    );
+
+    let repeated = app(pool.clone())
+        .oneshot(post(
+            "/auth/reset-password",
+            &json!({ "token": token, "password": "OtraMas789!" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        repeated.status(),
+        StatusCode::UNAUTHORIZED,
+        "a reset token is single use"
+    );
+
+    let old_password = app(pool.clone())
+        .oneshot(post(
+            "/auth/login",
+            &json!({ "email": EMAIL, "password": PASSWORD }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(old_password.status(), StatusCode::NOT_FOUND);
+
+    let new_password = app(pool)
+        .oneshot(post(
+            "/auth/login",
+            &json!({ "email": EMAIL, "password": "NuevaSecreta456!" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(new_password.status(), StatusCode::OK);
+}

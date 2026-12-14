@@ -23,6 +23,8 @@ pub enum AuthError {
     UsernameOrEmailMissing,
     #[error("email not verified")]
     EmailNotVerified,
+    #[error("account disabled")]
+    AccountDisabled,
     #[error("refresh token is invalid or expired")]
     InvalidRefreshToken,
     #[error("password reset token is invalid or expired")]
@@ -56,7 +58,9 @@ impl IntoResponse for AuthError {
             | AuthError::InvalidPasswordResetToken
             | AuthError::MissingToken
             | AuthError::InvalidToken(_) => axum::http::StatusCode::UNAUTHORIZED,
-            AuthError::EmailNotVerified => axum::http::StatusCode::FORBIDDEN,
+            AuthError::EmailNotVerified | AuthError::AccountDisabled => {
+                axum::http::StatusCode::FORBIDDEN
+            }
             AuthError::Hash(_)
             | AuthError::Database(_)
             | AuthError::Migrate(_)

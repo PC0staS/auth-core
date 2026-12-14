@@ -26,3 +26,6 @@ time = { version = "0.3.55", features = ["serde", "serde-well-known"] }
 tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread"] }
 tracing = "0.1.44"
 uuid = { version = "1.29.3", features = ["serde"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

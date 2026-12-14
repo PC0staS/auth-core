@@ -1,11 +1,11 @@
 use axum::{
     Router,
-    routing::{delete, get, post},
+    routing::{get, post},
 };
 
 use crate::{handlers, state::AppState};
 
-pub fn routes() -> Router<AppState> {
+pub fn router() -> Router<AppState> {
     Router::new()
         .route("/auth/register", post(handlers::handle_register))
         .route("/auth/login", post(handlers::handle_login))
@@ -15,4 +15,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/auth/logout", post(handlers::handle_logout))
         .route("/auth/refresh", post(handlers::handle_refresh))
+        .route(
+            "/auth/forgot-password",
+            post(handlers::handle_forgot_password),
+        )
+        .route(
+            "/auth/reset-password",
+            post(handlers::handle_reset_password),
+        )
 }

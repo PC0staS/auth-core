@@ -113,8 +113,9 @@ pub(crate) async fn rotate_refresh_token(
     let mut tx = pool.begin().await?;
 
     let stored = sqlx::query(
-        "SELECT user_id, family_id, revoked_at, expires_at
-         FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE",
+        "SELECT rt.user_id, rt.family_id, rt.revoked_at, rt.expires_at, u.disabled_at
+         FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id
+         WHERE rt.token_hash = $1 FOR UPDATE OF rt",
     )
     .bind(presented_hash)
     .fetch_optional(&mut *tx)
@@ -125,6 +126,18 @@ pub(crate) async fn rotate_refresh_token(
     let family_id: Uuid = stored.try_get("family_id")?;
     let revoked_at: Option<OffsetDateTime> = stored.try_get("revoked_at")?;
     let expires_at: OffsetDateTime = stored.try_get("expires_at")?;
+    let disabled_at: Option<OffsetDateTime> = stored.try_get("disabled_at")?;
+
+    if disabled_at.is_some() {
+        // A disabled account must not be able to extend its session, and whatever
+        // it is holding right now dies with the family.
+        sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = $1")
+            .bind(family_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Err(AuthError::AccountDisabled);
+    }
 
     if revoked_at.is_some() {
         // If the token has already been revoked, we revoke all tokens in the same family to prevent token reuse.
@@ -319,6 +332,37 @@ mod tests {
             live_refresh_token_count(&pool, user.id).await,
             0,
             "reuse must revoke every token in the family"
+        );
+    }
+
+    #[sqlx::test]
+    async fn rotation_refuses_a_disabled_account_and_kills_its_family(pool: PgPool) {
+        let user = create_user(&pool, "pablo", "pablo@example.com", None)
+            .await
+            .expect("user should be created");
+        let token_hash = hash_refresh_token("first token");
+        create_refresh_token(&pool, user.id, &token_hash, one_hour_from_now())
+            .await
+            .expect("refresh token should be stored");
+        sqlx::query("UPDATE users SET disabled_at = now() WHERE id = $1")
+            .bind(user.id)
+            .execute(&pool)
+            .await
+            .expect("user should be disabled");
+
+        let result = rotate_refresh_token(
+            &pool,
+            &token_hash,
+            &hash_refresh_token("second token"),
+            one_hour_from_now(),
+        )
+        .await;
+
+        assert!(matches!(result, Err(AuthError::AccountDisabled)));
+        assert_eq!(
+            live_refresh_token_count(&pool, user.id).await,
+            0,
+            "a disabled account must not keep any live session"
         );
     }
 }

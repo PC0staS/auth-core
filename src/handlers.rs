@@ -13,7 +13,10 @@ use crate::{
     config::Config,
     crypto, db,
     error::AuthError,
-    models::{AuthUser, SessionResponse, UserCreateRequest, UserLoginRequest, UserResponse},
+    models::{
+        AuthUser, ForgotPasswordRequest, ResetPasswordRequest, SessionResponse, UserCreateRequest,
+        UserLoginRequest, UserResponse,
+    },
     state::AppState,
 };
 
@@ -36,7 +39,7 @@ fn dead_cookie(config: &Config) -> Cookie<'static> {
 pub async fn handle_register(
     State(state): State<AppState>,
     Json(payload): Json<UserCreateRequest>,
-) -> Result<(impl IntoResponse), AuthError> {
+) -> Result<impl IntoResponse, AuthError> {
     let hashed_password = crypto::hash_password(&payload.password)?;
 
     let user = db::create_user(
@@ -82,6 +85,12 @@ pub async fn handle_login(
             return Err(AuthError::UserNotFound);
         }
 
+        // Checked after the password: telling an unknown caller "this account is
+        // disabled" would confirm the email is registered.
+        if user.disabled_at.is_some() {
+            return Err(AuthError::AccountDisabled);
+        }
+
         let session = crypto::issue_session(&state.pool, user.id, &state.config).await?;
 
         let jar = CookieJar::new().add(refresh_cookie(&state.config, &session.refresh_token));
@@ -114,9 +123,9 @@ pub async fn handle_refresh(State(state): State<AppState>, jar: CookieJar) -> Re
         )
             .into_response(),
         // Revoked or reused: the cookie is dead, drop it so the client stops retrying.
-        Err(AuthError::InvalidRefreshToken) => (
+        Err(e @ (AuthError::InvalidRefreshToken | AuthError::AccountDisabled)) => (
             jar.remove(dead_cookie(&state.config)),
-            AuthError::InvalidRefreshToken,
+            e,
         )
             .into_response(),
         // Transient failure: do NOT sign the user out for a DB hiccup.
@@ -169,5 +178,51 @@ pub async fn handle_delete_account(
     AuthUser { user_id }: AuthUser,
 ) -> Result<StatusCode, AuthError> {
     db::delete_user(&state.pool, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn handle_forgot_password(
+    State(state): State<AppState>,
+    Json(payload): Json<ForgotPasswordRequest>,
+) -> Result<StatusCode, AuthError> {
+    // Always 204: a 404 here would turn this endpoint into "is this email registered?".
+    if let Some(user) = db::find_user_by_email(&state.pool, &payload.email).await? {
+        if user.disabled_at.is_none() {
+            let token = crypto::generate_refresh_token()?;
+            db::create_password_reset_token(
+                &state.pool,
+                user.id,
+                &crypto::hash_refresh_token(&token),
+                time::OffsetDateTime::now_utc() + crypto::RESET_TTL,
+            )
+            .await?;
+
+            match &state.mailer {
+                Some(mailer) => mailer.send_password_reset(&user.email, &token),
+                None => tracing::warn!(
+                    email = %user.email,
+                    token = %token,
+                    "no mailer configured: logging the reset token"
+                ),
+            }
+        }
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn handle_reset_password(
+    State(state): State<AppState>,
+    Json(payload): Json<ResetPasswordRequest>,
+) -> Result<StatusCode, AuthError> {
+    let new_hash = crypto::hash_password(&payload.password)?;
+
+    // Single use, and revokes every refresh token of the user in the same transaction.
+    db::consume_password_reset_token(
+        &state.pool,
+        &crypto::hash_refresh_token(&payload.token),
+        &new_hash,
+    )
+    .await?;
+
     Ok(StatusCode::NO_CONTENT)
 }

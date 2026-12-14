@@ -53,7 +53,7 @@ entropía real; no hay nada que adivinar, así que hashear rápido basta.
 
 ```sql
 users(id uuid pk, email citext unique, password_hash text nullable,
-      email_verified_at timestamptz, created_at)
+      email_verified_at timestamptz, disabled_at timestamptz, created_at)
 refresh_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
                family_id uuid, expires_at, revoked_at)
 password_reset_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
@@ -260,12 +260,22 @@ capa HTTP. `cargo check` compila limpio (solo warnings de `dead_code`).
 
 ### Pendiente, en orden
 
-1. Extractor `AuthUser` (`FromRequestParts<AppState>`) y `handle_me`.
-2. `handle_refresh` (`rotate_refresh_token` + nueva cookie) y `handle_logout`.
-3. `handle_forgot_password` y `handle_reset_password`.
-4. `routes.rs`: `pub fn router() -> Router<AppState>`. Sin `.with_state()`.
+Fase 5 cerrada (register, login, refresh, logout, me, forgot, reset), con tests
+de integración en `tests/auth_flow.rs` (`Router::oneshot` + `#[sqlx::test]`).
+Siguiente:
+
+1. `GovernorLayer` en register/login/forgot (Fase 6).
+2. Verificación de email (`require_verified_email` sigue sin usar).
+3. OAuth GitHub (Fase 7).
 
 ### Deuda conocida (no bloquea)
+
+- `disabled_at` (migración 0005): `NULL` = activo. Se comprueba en `login`
+  (403, **después** de verificar la contraseña, para no confirmar emails) y
+  dentro de la transacción de `rotate_refresh_token`, que además revoca la
+  familia. No se comprueba en `AuthUser`: un baneado conserva su access hasta
+  15 min, pero no puede renovarlo. El setter es de la app:
+  `UPDATE users SET disabled_at = now() WHERE id = $1`.
 
 - Cookie sin `Max-Age` (dura lo que la sesión del navegador) ni `Secure`.
   `Secure` rompe el flujo en local por http: decidir flag o fijarlo siempre.
