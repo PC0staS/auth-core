@@ -166,6 +166,18 @@ async fn register_and_login(pool: &PgPool) -> Response {
     logged_in
 }
 
+async fn access_token(app: Router) -> String {
+    body_json(
+        app.oneshot(post("/auth/login", &credentials()))
+            .await
+            .expect("login should answer"),
+    )
+    .await["access_token"]
+        .as_str()
+        .expect("login should return an access token")
+        .to_string()
+}
+
 #[sqlx::test]
 async fn register_returns_201_without_a_session_and_me_returns_the_user(pool: PgPool) {
     assert_eq!(register(&pool).await.status(), StatusCode::CREATED);
@@ -390,4 +402,121 @@ async fn reset_password_replaces_the_hash_and_kills_existing_sessions(pool: PgPo
         .await
         .unwrap();
     assert_eq!(new_password.status(), StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn unverified_users_are_forbidden_on_protected_routes(pool: PgPool) {
+    let app = app_with(pool, Some(Arc::new(CapturingMailer::default())), true);
+
+    let registered = app
+        .clone()
+        .oneshot(post("/auth/register", &credentials()))
+        .await
+        .unwrap();
+    assert_eq!(registered.status(), StatusCode::CREATED);
+
+    let access = access_token(app.clone()).await;
+    let me = app.oneshot(me_request(&access)).await.unwrap();
+    assert_eq!(me.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test]
+async fn verifying_the_email_unblocks_protected_routes(pool: PgPool) {
+    let mailer = Arc::new(CapturingMailer::default());
+    let app = app_with(pool, Some(mailer.clone()), true);
+
+    assert_eq!(
+        app.clone()
+            .oneshot(post("/auth/register", &credentials()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let access = access_token(app.clone()).await;
+
+    let token = mailer.verification_token();
+    let verified = app
+        .clone()
+        .oneshot(get(&format!("/auth/verify-email?token={token}")))
+        .await
+        .unwrap();
+    assert_eq!(verified.status(), StatusCode::NO_CONTENT);
+
+    let me = app.oneshot(me_request(&access)).await.unwrap();
+    assert_eq!(me.status(), StatusCode::OK);
+}
+
+#[sqlx::test]
+async fn verifying_twice_is_idempotent(pool: PgPool) {
+    let mailer = Arc::new(CapturingMailer::default());
+    let app = app_with(pool, Some(mailer.clone()), true);
+
+    assert_eq!(
+        app.clone()
+            .oneshot(post("/auth/register", &credentials()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+
+    let token = mailer.verification_token();
+    let link = get(&format!("/auth/verify-email?token={token}"));
+
+    assert_eq!(
+        app.clone().oneshot(link).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    // A link scanner or a double click must not turn a good link into an error page.
+    assert_eq!(
+        app.oneshot(get(&format!("/auth/verify-email?token={token}")))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+}
+
+#[sqlx::test]
+async fn unknown_token_is_401_and_resend_requires_a_bearer(pool: PgPool) {
+    let mailer = Arc::new(CapturingMailer::default());
+    let app = app_with(pool, Some(mailer.clone()), true);
+
+    let unknown = app
+        .clone()
+        .oneshot(get("/auth/verify-email?token=nope"))
+        .await
+        .unwrap();
+    assert_eq!(unknown.status(), StatusCode::UNAUTHORIZED);
+
+    assert_eq!(
+        app.clone()
+            .oneshot(post("/auth/register", &credentials()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CREATED
+    );
+    let first = mailer.verification_token();
+    let access = access_token(app.clone()).await;
+
+    let anonymous = app
+        .clone()
+        .oneshot(post("/auth/resend-verification", &json!({})))
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    let resent = app
+        .clone()
+        .oneshot(post_bearer("/auth/resend-verification", &access))
+        .await
+        .unwrap();
+    assert_eq!(resent.status(), StatusCode::NO_CONTENT);
+    assert_ne!(
+        mailer.verification_token(),
+        first,
+        "resend must mint a new token"
+    );
 }
