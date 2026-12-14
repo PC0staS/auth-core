@@ -324,6 +324,52 @@ pub(crate) async fn consume_email_verification_token(
     Ok(user_id)
 }
 
+pub(crate) async fn create_oauth_state(
+    pool: &PgPool,
+    state: &str,
+    provider: &str,
+    code_verifier: &str,
+    expires_at: OffsetDateTime,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "INSERT INTO auth.oauth_states (state, provider, code_verifier, expires_at)
+         VALUES ($1, $2, $3, $4)",
+    )
+    .bind(state)
+    .bind(provider)
+    .bind(code_verifier)
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Abandoned flows never reach the callback, so sweep them opportunistically
+/// instead of running a background job.
+pub(crate) async fn delete_expired_oauth_states(pool: &PgPool) -> Result<(), AuthError> {
+    sqlx::query("DELETE FROM auth.oauth_states WHERE expires_at < now()")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Single atomic read-and-delete: a replayed callback finds nothing.
+pub(crate) async fn consume_oauth_state(
+    pool: &PgPool,
+    state: &str,
+) -> Result<Option<(String, String)>, AuthError> {
+    delete_expired_oauth_states(&pool).await?;
+    let row = sqlx::query_as::<_, (String, String)>(
+        "DELETE FROM auth.oauth_states
+         WHERE state = $1 AND expires_at > now()
+         RETURNING provider, code_verifier",
+    )
+    .bind(state)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,6 +475,24 @@ mod tests {
             live_refresh_token_count(&pool, user.id).await,
             0,
             "a disabled account must not keep any live session"
+        );
+    }
+
+    #[sqlx::test]
+    async fn oauth_state_is_consumed_once(pool: PgPool) {
+        let expires_at = OffsetDateTime::now_utc() + Duration::minutes(5);
+        create_oauth_state(&pool, "state-1", "github", "verifier-1", expires_at)
+            .await
+            .expect("state should be stored");
+
+        assert_eq!(
+            consume_oauth_state(&pool, "state-1").await.unwrap(),
+            Some(("github".to_string(), "verifier-1".to_string()))
+        );
+        assert_eq!(
+            consume_oauth_state(&pool, "state-1").await.unwrap(),
+            None,
+            "a consumed state cannot be replayed"
         );
     }
 }

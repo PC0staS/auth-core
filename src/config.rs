@@ -1,3 +1,5 @@
+use crate::oauth::{OAuthConfig, ProviderSettings};
+
 #[derive(Clone)]
 pub struct Config {
     pub(crate) jwt_secret: Vec<u8>,          // Secret key for signing JWTs
@@ -7,6 +9,7 @@ pub struct Config {
     pub(crate) cookie_secure: bool,          // Whether the cookie should be marked as secure
     pub(crate) require_verified_email: bool, // Whether to require email verification for login
     pub(crate) cookie_path: String,          // endpoint path for authentication cookies
+    pub(crate) oauth: Option<OAuthConfig>,   // OAuth providers, None when unconfigured
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +59,14 @@ impl Config {
             cookie_secure,
             require_verified_email,
             cookie_path,
+            oauth: None,
         })
+    }
+
+    /// Enables OAuth after construction, for apps that build `Config` by hand.
+    pub fn with_oauth(mut self, oauth: OAuthConfig) -> Self {
+        self.oauth = Some(oauth);
+        self
     }
 
     pub fn from_env() -> Result<Self, ConfigError> {
@@ -81,7 +91,7 @@ impl Config {
             .map(|v| v == "true")
             .unwrap_or(true);
         let cookie_path = std::env::var("COOKIE_PATH").unwrap_or_else(|_| "/auth".to_string());
-        Self::new(
+        let mut config = Self::new(
             secret,
             access_ttl,
             refresh_ttl,
@@ -89,7 +99,65 @@ impl Config {
             cookie_secure,
             require_verified_email,
             cookie_path,
-        )
+        )?;
+        config.oauth = oauth_from_env()?;
+        Ok(config)
+    }
+}
+
+/// Reads GitHub credentials from the environment. All or nothing: a partial set
+/// is a misconfiguration and fails loudly instead of silently disabling OAuth.
+fn oauth_from_env() -> Result<Option<OAuthConfig>, ConfigError> {
+    let github = provider_settings_from_env(
+        "GITHUB",
+        &["read:user", "user:email"],
+    )?;
+    let google = provider_settings_from_env(
+        "GOOGLE",
+        &["openid", "email", "profile"],
+    )?;
+
+    if github.is_none() && google.is_none() {
+        return Ok(None);
+    }
+
+    let state_ttl = std::env::var("OAUTH_STATE_TTL_SECS")
+        .ok()
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(time::Duration::seconds)
+        .unwrap_or(time::Duration::minutes(10));
+
+    let success_redirect = std::env::var("OAUTH_SUCCESS_REDIRECT").ok();
+
+    Ok(Some(OAuthConfig {
+        state_ttl,
+        success_redirect,
+        github,
+        google,
+    }))
+}
+
+/// Reads `{PREFIX}_CLIENT_ID`, `{PREFIX}_CLIENT_SECRET` and `{PREFIX}_REDIRECT_URI`.
+/// All or nothing: a partial set is a misconfiguration and fails loudly.
+fn provider_settings_from_env(
+    prefix: &str,
+    scopes: &[&str],
+) -> Result<Option<ProviderSettings>, ConfigError> {
+    let client_id = std::env::var(format!("{prefix}_CLIENT_ID")).ok();
+    let client_secret = std::env::var(format!("{prefix}_CLIENT_SECRET")).ok();
+    let redirect_uri = std::env::var(format!("{prefix}_REDIRECT_URI")).ok();
+
+    match (client_id, client_secret, redirect_uri) {
+        (None, None, None) => Ok(None),
+        (Some(client_id), Some(client_secret), Some(redirect_uri)) => Ok(Some(ProviderSettings {
+            client_id,
+            client_secret,
+            redirect_uri,
+            scopes: scopes.iter().map(|s| s.to_string()).collect(),
+        })),
+        _ => Err(ConfigError::MissingEnv(
+            "each provider needs CLIENT_ID, CLIENT_SECRET and REDIRECT_URI together",
+        )),
     }
 }
 

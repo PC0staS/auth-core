@@ -32,6 +32,11 @@ pub fn router() -> Router<AppState> {
             "/auth/resend-verification",
             post(handlers::handle_resend_verification),
         )
+        // Authorize writes a row per hit, so throttle it against state-table floods.
+        .route(
+            "/auth/oauth/{provider}",
+            get(handlers::handle_oauth_authorize),
+        )
         .layer(governor);
 
     Router::new()
@@ -46,5 +51,9 @@ pub fn router() -> Router<AppState> {
             post(handlers::handle_reset_password),
         )
         .route("/auth/verify-email", get(handlers::handle_verify_email))
+        .route(
+            "/auth/oauth/{provider}/callback",
+            get(handlers::handle_oauth_callback),
+        )
         .merge(throttled)
 }

@@ -1,12 +1,17 @@
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::{
     CookieJar,
     cookie::{Cookie, SameSite},
+};
+use oauth2::{
+    AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
+    EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
+    basic::BasicClient,
 };
 
 use crate::{
@@ -15,9 +20,10 @@ use crate::{
     error::AuthError,
     extract::user_id_from_bearer,
     models::{
-        AuthUser, ForgotPasswordRequest, ResetPasswordRequest, SessionResponse, UserCreateRequest,
-        UserLoginRequest, UserResponse, VerifyEmailQuery,
+        AuthUser, ForgotPasswordRequest, OAuthCallbackQuery, ResetPasswordRequest, SessionResponse,
+        UserCreateRequest, UserLoginRequest, UserResponse, VerifyEmailQuery,
     },
+    oauth::{ExternalProfile, Provider, ProviderSettings},
     state::AppState,
 };
 
@@ -79,11 +85,8 @@ pub async fn handle_verify_email(
     State(state): State<AppState>,
     Query(payload): Query<VerifyEmailQuery>,
 ) -> Result<StatusCode, AuthError> {
-    db::consume_email_verification_token(
-        &state.pool,
-        &crypto::hash_refresh_token(&payload.token),
-    )
-    .await?;
+    db::consume_email_verification_token(&state.pool, &crypto::hash_refresh_token(&payload.token))
+        .await?;
 
     Ok(StatusCode::NO_CONTENT)
 }
@@ -285,4 +288,271 @@ pub async fn handle_reset_password(
     .await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+const OAUTH_STATE_COOKIE: &str = "oauth_state";
+
+fn oauth_state_cookie(config: &Config, ttl: time::Duration, state: &str) -> Cookie<'static> {
+    Cookie::build((OAUTH_STATE_COOKIE, state.to_string()))
+        .path(config.cookie_path.clone())
+        .http_only(true)
+        .secure(config.cookie_secure)
+        .same_site(SameSite::Lax)
+        .max_age(ttl)
+        .build()
+}
+
+pub async fn handle_oauth_authorize(
+    State(state): State<AppState>,
+    Path(provider_slug): Path<String>,
+) -> Result<(CookieJar, Redirect), AuthError> {
+    let provider = provider_slug.parse::<Provider>()?;
+    let oauth = state
+        .config
+        .oauth
+        .as_ref()
+        .ok_or(AuthError::UnknownOAuthProvider)?;
+    let settings = oauth
+        .settings(provider)
+        .ok_or(AuthError::UnknownOAuthProvider)?;
+
+    let client = oauth_client(provider, settings)?;
+
+    let (pkce_challenge, pkce_verifier) = PkceCodeChallenge::new_random_sha256();
+
+    let mut request = client
+        .authorize_url(CsrfToken::new_random)
+        .set_pkce_challenge(pkce_challenge);
+    for scope in &settings.scopes {
+        request = request.add_scope(Scope::new(scope.clone()));
+    }
+    let (url, csrf) = request.url();
+
+    db::create_oauth_state(
+        &state.pool,
+        csrf.secret(),
+        provider.as_str(),
+        pkce_verifier.secret(),
+        time::OffsetDateTime::now_utc() + oauth.state_ttl,
+    )
+    .await?;
+
+    let jar = CookieJar::new().add(oauth_state_cookie(
+        &state.config,
+        oauth.state_ttl,
+        csrf.secret(),
+    ));
+    Ok((jar, Redirect::to(url.as_str())))
+}
+
+fn oauth_client(
+    provider: Provider,
+    settings: &ProviderSettings,
+) -> Result<
+    BasicClient<EndpointSet, EndpointNotSet, EndpointNotSet, EndpointNotSet, EndpointSet>,
+    AuthError,
+> {
+    Ok(BasicClient::new(ClientId::new(settings.client_id.clone()))
+        .set_client_secret(ClientSecret::new(settings.client_secret.clone()))
+        // Client credentials in the body: both GitHub and Google accept this;
+        // HTTP Basic auth is not universally supported on their token endpoints.
+        .set_auth_type(AuthType::RequestBody)
+        .set_auth_uri(
+            AuthUrl::new(provider.auth_url().to_string())
+                .map_err(|e| AuthError::OAuth(e.to_string()))?,
+        )
+        .set_token_uri(
+            TokenUrl::new(provider.token_url().to_string())
+                .map_err(|e| AuthError::OAuth(e.to_string()))?,
+        )
+        .set_redirect_uri(
+            RedirectUrl::new(settings.redirect_uri.clone())
+                .map_err(|e| AuthError::OAuth(e.to_string()))?,
+        ))
+}
+
+fn dead_oauth_state_cookie(config: &Config) -> Cookie<'static> {
+    Cookie::build(OAUTH_STATE_COOKIE)
+        .path(config.cookie_path.clone())
+        .build()
+}
+
+pub async fn handle_oauth_callback(
+    State(state): State<AppState>,
+    Path(provider_slug): Path<String>,
+    Query(query): Query<OAuthCallbackQuery>,
+    jar: CookieJar,
+) -> Result<Response, AuthError> {
+    let provider = provider_slug.parse::<Provider>()?;
+    let oauth = state
+        .config
+        .oauth
+        .as_ref()
+        .ok_or(AuthError::UnknownOAuthProvider)?;
+    let settings = oauth
+        .settings(provider)
+        .ok_or(AuthError::UnknownOAuthProvider)?;
+
+    if let Some(error) = query.error.as_deref() {
+        tracing::debug!(
+            %error,
+            description = query.error_description.as_deref().unwrap_or(""),
+            "oauth provider denied the request"
+        );
+        return Err(AuthError::OAuthRejected);
+    }
+
+    let code = query.code.ok_or(AuthError::OAuthCallbackInvalid)?;
+    let state_param = query.state.ok_or(AuthError::OAuthCallbackInvalid)?;
+
+    // Browser binding: a callback replayed in a different browser (login CSRF)
+    // carries no matching cookie.
+    let cookie_state = jar.get(OAUTH_STATE_COOKIE).map(|c| c.value().to_string());
+    if cookie_state.as_deref() != Some(state_param.as_str()) {
+        return Err(AuthError::OAuthRejected);
+    }
+
+    let (stored_provider, code_verifier) = db::consume_oauth_state(&state.pool, &state_param)
+        .await?
+        .ok_or(AuthError::OAuthCallbackInvalid)?;
+    if stored_provider != provider.as_str() {
+        return Err(AuthError::OAuthCallbackInvalid);
+    }
+
+    let client = oauth_client(provider, settings)?;
+    let http = oauth2::reqwest::Client::new();
+    let token = client
+        .exchange_code(AuthorizationCode::new(code))
+        .set_pkce_verifier(PkceCodeVerifier::new(code_verifier))
+        .request_async(&http)
+        .await
+        .map_err(|e| AuthError::OAuth(e.to_string()))?;
+    let access_token = token.access_token().secret().to_string();
+
+    let profile = fetch_profile(provider, &http, &access_token).await?;
+
+    let provisioner = state
+        .user_provisioner
+        .as_ref()
+        .ok_or_else(|| AuthError::OAuth("user provisioner not configured".to_string()))?;
+    let user_id = provisioner.provision(&profile).await?;
+
+    let session = crypto::issue_session(&state.pool, user_id, &state.config).await?;
+
+    let jar = jar
+        .remove(dead_oauth_state_cookie(&state.config))
+        .add(refresh_cookie(&state.config, &session.refresh_token));
+
+    let body = match &oauth.success_redirect {
+        Some(url) => Redirect::to(url).into_response(),
+        None => Json(SessionResponse::from(session)).into_response(),
+    };
+    Ok((jar, body).into_response())
+}
+
+#[derive(serde::Deserialize)]
+struct GithubUser {
+    id: i64,
+    login: String,
+    name: Option<String>,
+    avatar_url: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct GithubEmail {
+    email: String,
+    primary: bool,
+    verified: bool,
+}
+
+async fn fetch_profile(
+    provider: Provider,
+    http: &oauth2::reqwest::Client,
+    access_token: &str,
+) -> Result<ExternalProfile, AuthError> {
+    match provider {
+        Provider::Github => fetch_github_profile(http, access_token).await,
+        Provider::Google => fetch_google_profile(http, access_token).await,
+    }
+}
+
+async fn fetch_github_profile(
+    http: &oauth2::reqwest::Client,
+    access_token: &str,
+) -> Result<ExternalProfile, AuthError> {
+    let user: GithubUser = get_json(http, Provider::Github.user_url(), access_token).await?;
+    let emails_url = Provider::Github
+        .emails_url()
+        .expect("GitHub always exposes an emails endpoint");
+    let emails: Vec<GithubEmail> = get_json(http, emails_url, access_token).await?;
+
+    // Only a provider-verified email counts; prefer the primary one.
+    let verified = emails
+        .iter()
+        .filter(|e| e.verified)
+        .max_by_key(|e| e.primary);
+
+    Ok(ExternalProfile {
+        provider: Provider::Github,
+        provider_user_id: user.id.to_string(),
+        email: verified.map(|e| e.email.clone()),
+        email_verified: verified.is_some(),
+        username: Some(user.login),
+        name: user.name,
+        avatar_url: user.avatar_url,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct GoogleUser {
+    sub: String,
+    email: Option<String>,
+    #[serde(default)]
+    email_verified: bool,
+    name: Option<String>,
+    picture: Option<String>,
+}
+
+async fn fetch_google_profile(
+    http: &oauth2::reqwest::Client,
+    access_token: &str,
+) -> Result<ExternalProfile, AuthError> {
+    let user: GoogleUser = get_json(http, Provider::Google.user_url(), access_token).await?;
+
+    // Only expose the email as linking material when Google says it is verified.
+    let email = user.email.filter(|_| user.email_verified);
+    let email_verified = email.is_some();
+
+    Ok(ExternalProfile {
+        provider: Provider::Google,
+        provider_user_id: user.sub,
+        email,
+        email_verified,
+        username: None,
+        name: user.name,
+        avatar_url: user.picture,
+    })
+}
+
+async fn get_json<T: serde::de::DeserializeOwned>(
+    http: &oauth2::reqwest::Client,
+    url: &str,
+    access_token: &str,
+) -> Result<T, AuthError> {
+    let response = http
+        .get(url)
+        .header(oauth2::reqwest::header::USER_AGENT, "auth-core")
+        .header(oauth2::reqwest::header::ACCEPT, "application/json")
+        .bearer_auth(access_token)
+        .send()
+        .await
+        .map_err(|e| AuthError::OAuth(e.to_string()))?;
+    let response = response
+        .error_for_status()
+        .map_err(|e| AuthError::OAuth(e.to_string()))?;
+    let body = response
+        .text()
+        .await
+        .map_err(|e| AuthError::OAuth(e.to_string()))?;
+    serde_json::from_str(&body).map_err(|e| AuthError::OAuth(e.to_string()))
 }

@@ -1,6 +1,12 @@
 use std::sync::{Arc, Mutex};
 
-use auth_core::{config::Config, mailer::Mailer, routes::router, state::AppState};
+use auth_core::{
+    config::Config,
+    mailer::Mailer,
+    oauth::{OAuthConfig, ProviderSettings},
+    routes::router,
+    state::AppState,
+};
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -69,6 +75,7 @@ fn app_with(
         pool,
         config,
         mailer,
+        user_provisioner: None,
     })
 }
 
@@ -519,4 +526,183 @@ async fn unknown_token_is_401_and_resend_requires_a_bearer(pool: PgPool) {
         first,
         "resend must mint a new token"
     );
+}
+
+fn app_with_oauth(pool: PgPool) -> Router {
+    let oauth = OAuthConfig {
+        state_ttl: Duration::minutes(10),
+        success_redirect: None,
+        github: Some(ProviderSettings {
+            client_id: "github-client".to_string(),
+            client_secret: "github-secret".to_string(),
+            redirect_uri: "https://app.test/auth/oauth/github/callback".to_string(),
+            scopes: vec!["read:user".to_string(), "user:email".to_string()],
+        }),
+        google: Some(ProviderSettings {
+            client_id: "google-client".to_string(),
+            client_secret: "google-secret".to_string(),
+            redirect_uri: "https://app.test/auth/oauth/google/callback".to_string(),
+            scopes: vec![
+                "openid".to_string(),
+                "email".to_string(),
+                "profile".to_string(),
+            ],
+        }),
+    };
+    let config = Config::new(
+        vec![7u8; 32],
+        Duration::minutes(15),
+        Duration::days(30),
+        "refresh_token",
+        false,
+        false,
+        "/auth",
+    )
+    .expect("test config should be valid")
+    .with_oauth(oauth);
+
+    router().with_state(AppState {
+        pool,
+        config,
+        mailer: None,
+        user_provisioner: None,
+    })
+}
+
+fn get_forwarded(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(uri)
+        // Present so SmartIpKeyExtractor has a key without ConnectInfo.
+        .header("x-forwarded-for", "203.0.113.7")
+        .body(Body::empty())
+        .expect("request should build")
+}
+
+#[sqlx::test]
+async fn oauth_authorize_redirects_with_pkce_and_stores_the_state(pool: PgPool) {
+    let response = app_with_oauth(pool.clone())
+        .oneshot(get_forwarded("/auth/oauth/github"))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert!(location.starts_with("https://github.com/login/oauth/authorize?"));
+    assert!(location.contains("code_challenge_method=S256"));
+    assert!(location.contains("code_challenge="));
+
+    let state_in_url = location
+        .split("state=")
+        .nth(1)
+        .unwrap()
+        .split('&')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let set_cookie = response
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    let cookie_state = set_cookie
+        .split("oauth_state=")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    assert_eq!(
+        cookie_state, state_in_url,
+        "the cookie must carry the same state as the URL"
+    );
+
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM auth.oauth_states WHERE state = $1 AND provider = 'github'",
+    )
+    .bind(&state_in_url)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1, "the flow's state must be persisted once");
+}
+
+#[sqlx::test]
+async fn oauth_authorize_rejects_unknown_providers(pool: PgPool) {
+    let response = app_with_oauth(pool)
+        .oneshot(get_forwarded("/auth/oauth/gitlab"))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+fn get_with_cookie(uri: &str, cookie: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .expect("request should build")
+}
+
+#[sqlx::test]
+async fn oauth_callback_requires_matching_browser_state(pool: PgPool) {
+    let app = app_with_oauth(pool);
+
+    let no_cookie = app
+        .clone()
+        .oneshot(get("/auth/oauth/github/callback?code=c&state=s"))
+        .await
+        .unwrap();
+    assert_eq!(no_cookie.status(), StatusCode::FORBIDDEN);
+
+    let mismatch = app
+        .oneshot(get_with_cookie(
+            "/auth/oauth/github/callback?code=c&state=s",
+            "oauth_state=other",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(mismatch.status(), StatusCode::FORBIDDEN);
+}
+
+#[sqlx::test]
+async fn oauth_callback_rejects_unknown_state(pool: PgPool) {
+    let response = app_with_oauth(pool)
+        .oneshot(get_with_cookie(
+            "/auth/oauth/github/callback?code=c&state=ghost",
+            "oauth_state=ghost",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[sqlx::test]
+async fn oauth_authorize_redirects_to_google(pool: PgPool) {
+    let response = app_with_oauth(pool)
+        .oneshot(get_forwarded("/auth/oauth/google"))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let location = response
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(location.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"));
+    assert!(location.contains("code_challenge_method=S256"));
 }

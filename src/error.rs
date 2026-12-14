@@ -33,6 +33,14 @@ pub enum AuthError {
     MissingToken,
     #[error("email verification token is invalid or expired")]
     InvalidEmailVerificationToken,
+    #[error("unknown oauth provider")]
+    UnknownOAuthProvider,
+    #[error("oauth login rejected")]
+    OAuthRejected,
+    #[error("oauth error: {0}")]
+    OAuth(String),
+    #[error("invalid oauth callback")]
+    OAuthCallbackInvalid,
 }
 
 impl From<sqlx::Error> for AuthError {
@@ -54,20 +62,24 @@ impl IntoResponse for AuthError {
     fn into_response(self) -> axum::response::Response {
         let status_code = match &self {
             AuthError::EmailTaken | AuthError::UsernameTaken => axum::http::StatusCode::CONFLICT,
-            AuthError::UserNotFound => axum::http::StatusCode::NOT_FOUND,
+            AuthError::UserNotFound | AuthError::UnknownOAuthProvider => {
+                axum::http::StatusCode::NOT_FOUND
+            }
             AuthError::UsernameOrEmailMissing => axum::http::StatusCode::BAD_REQUEST,
+            AuthError::OAuthCallbackInvalid => axum::http::StatusCode::BAD_REQUEST,
             AuthError::InvalidEmailVerificationToken
             | AuthError::InvalidRefreshToken
             | AuthError::InvalidPasswordResetToken
             | AuthError::MissingToken
             | AuthError::InvalidToken(_) => axum::http::StatusCode::UNAUTHORIZED,
-            AuthError::EmailNotVerified | AuthError::AccountDisabled => {
+            AuthError::EmailNotVerified | AuthError::AccountDisabled | AuthError::OAuthRejected => {
                 axum::http::StatusCode::FORBIDDEN
             }
             AuthError::Hash(_)
             | AuthError::Database(_)
             | AuthError::Migrate(_)
-            | AuthError::Random => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            | AuthError::Random
+            | AuthError::OAuth(_) => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
         };
 
         // Internal detail stays in the server log; the client gets a generic message.
@@ -90,6 +102,10 @@ impl IntoResponse for AuthError {
             }
             AuthError::Random => {
                 tracing::error!("OS random source failed");
+                "internal error".to_string()
+            }
+            AuthError::OAuth(e) => {
+                tracing::error!(error = %e, "oauth error");
                 "internal error".to_string()
             }
             AuthError::MissingToken => {

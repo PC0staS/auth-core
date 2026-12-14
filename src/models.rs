@@ -80,6 +80,15 @@ pub struct VerifyEmailQuery {
     pub token: String,
 }
 
+/// Query string of `GET /auth/oauth/{provider}/callback`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthCallbackQuery {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub access_token: String,

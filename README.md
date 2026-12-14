@@ -35,8 +35,8 @@ POST /auth/forgot-password
 POST /auth/reset-password
 GET  /auth/verify-email?token=  idempotente
 POST /auth/resend-verification  (Bearer, rate limited)
-GET  /auth/oauth/:provider      ← Fase 7, no existe aún
-GET  /auth/oauth/:provider/callback
+GET  /auth/oauth/{provider}            303 al proveedor (github | google)
+GET  /auth/oauth/{provider}/callback   canje + UserProvisioner + sesión
 ```
 
 ## Modelo de tokens
@@ -69,6 +69,8 @@ auth.email_verification_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
                                expires_at, used_at)
 auth.oauth_accounts(id uuid pk, user_id uuid fk, provider text,
                     provider_user_id text, unique(provider, provider_user_id))
+auth.oauth_states(state text pk, provider text, code_verifier text,
+                  created_at timestamptz, expires_at timestamptz)
 ```
 
 Todo lo de la crate vive en el schema **`auth`**. La app es libre de usar `public`
@@ -77,6 +79,37 @@ migrador en `public`, así que si la app tiene migraciones propias necesitan
 versiones a partir de `1001` y `Migrator::set_ignore_missing(true)`.
 
 `password_hash` es nullable: los usuarios de OAuth no tienen contraseña.
+
+## OAuth (GitHub / Google)
+
+Authorization Code + PKCE (S256). Enum cerrado `Provider { Github, Google }`:
+cada variante sabe sus endpoints, así que añadir un proveedor obliga a rellenar
+cada `match` (el compilador no deja huecos). Credenciales del cliente en el body
+del token endpoint (`client_secret_post`), que ambos aceptan.
+
+- `GET /auth/oauth/{provider}`: genera `state` + `code_verifier`, guarda la fila
+  en `auth.oauth_states` (`state` es PK; se consume con un único
+  `DELETE … RETURNING`), pone cookie `oauth_state` (`HttpOnly; SameSite=Lax;
+  Path=cookie_path`) y responde 303. La ruta va rate-limited.
+- `GET …/callback`: exige que la cookie coincida con el `state` de la query
+  (binding de navegador → corta login CSRF), consume el state, canjea el `code`
+  con el verifier y obtiene el perfil:
+  - **GitHub**: `GET /user` + `GET /user/emails` (scope `user:email`); solo cuenta
+    un email `verified: true` (prefiere `primary`).
+  - **Google**: `GET /userinfo` (scope `openid email profile`); `email_verified`
+    viene en la propia respuesta.
+  El email llega al provisioner como material de vínculo **solo** si el proveedor
+  lo dio verificado; la crate nunca escribe `email_verified_at` por su cuenta.
+- `UserProvisioner::provision(&ExternalProfile) -> Result<Uuid, AuthError>`:
+  la app crea/vincula el usuario (puede rechazar con `AuthError::OAuthRejected`
+  → 403). Después la crate inserta `auth.oauth_accounts` y emite sesión: cookie
+  de refresh + 303 a `OAUTH_SUCCESS_REDIRECT`, o JSON `{access_token, expires_in}`
+  si no está definido.
+
+Env: `GITHUB_CLIENT_ID` / `GITHUB_CLIENT_SECRET` / `GITHUB_REDIRECT_URI` y
+`GOOGLE_CLIENT_ID` / `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` (cada
+proveedor todo-o-nada; parcial = error). Opcionales: `OAUTH_STATE_TTL_SECS`
+(600) y `OAUTH_SUCCESS_REDIRECT`.
 
 ## Plan por fases
 
@@ -303,11 +336,10 @@ cambiar el nombre de esa tabla. Consecuencias, ya aplicadas:
 
 1. **`Mailer` real en auth-service** (`ConsoleMailer`). Hoy es `mailer: None` y
    los tokens de reset y verificación solo aparecen en el log del binario.
-2. **OAuth GitHub** (Fase 7): crate `oauth2`, Authorization Code + PKCE,
-   `UserProvisioner` para el upsert, tabla `auth.oauth_accounts`. Mantener
-   `SameSite=Lax` o el callback no recibe cookies.
-3. Google (Fase 8): igual, pidiendo `/user/emails` cuando `email: null`.
-4. Alinear el README de auth-service: arrastra ejemplos viejos
+2. **Conectar `UserProvisioner` en auth-service**: hoy es `None`, así que el
+   callback OAuth devuelve 500. Implementarlo con `db::create_user(.., None)` +
+   `db::update_user_email_verified_at(..)` y pasarlo en `AppState`.
+3. Alinear el README de auth-service: arrastra ejemplos viejos
    (`config.database_url`, `auth_core::router(state)`, puerto 9000).
 
 ### Deuda conocida (no bloquea)

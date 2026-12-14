@@ -6,5 +6,6 @@ pub mod extract;
 pub mod handlers;
 pub mod mailer;
 pub mod models;
+pub mod oauth;
 pub mod routes;
 pub mod state;
