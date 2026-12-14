@@ -1,3 +1,4 @@
+use axum::response::IntoResponse;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -18,6 +19,8 @@ pub enum AuthError {
     Random,
     #[error("user not found")]
     UserNotFound,
+    #[error("email not verified")]
+    EmailNotVerified,
     #[error("refresh token is invalid or expired")]
     InvalidRefreshToken,
     #[error("password reset token is invalid or expired")]
@@ -36,5 +39,19 @@ impl From<sqlx::Error> for AuthError {
             }
         }
         Self::Database(e)
+    }
+}
+
+impl IntoResponse for AuthError {
+    fn into_response(self) -> axum::response::Response {
+        let status_code = match self {
+            AuthError::EmailTaken | AuthError::UsernameTaken => axum::http::StatusCode::CONFLICT,
+            AuthError::UserNotFound => axum::http::StatusCode::NOT_FOUND,
+            AuthError::InvalidRefreshToken | AuthError::InvalidPasswordResetToken => {
+                axum::http::StatusCode::UNAUTHORIZED
+            }
+            _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        (status_code, self.to_string()).into_response()
     }
 }

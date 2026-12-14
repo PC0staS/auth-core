@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use crate::{config::Config, error::AuthError};
+use crate::{config::Config, db, error::AuthError, models::Session};
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct AccessClaims {
@@ -60,6 +60,30 @@ pub(crate) fn hash_refresh_token(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
+pub(crate) async fn issue_session(
+    pool: &sqlx::PgPool,
+    user_id: Uuid,
+    cfg: &Config,
+) -> Result<Session, AuthError> {
+    let access_token = issue_access(user_id, cfg)?;
+    let refresh_token = generate_refresh_token()?;
+    let refresh_token_hash = hash_refresh_token(&refresh_token);
+
+    db::create_refresh_token(
+        pool,
+        user_id,
+        &refresh_token_hash,
+        time::OffsetDateTime::now_utc() + cfg.refresh_ttl,
+    )
+    .await?;
+
+    Ok(Session {
+        access_token,
+        expires_in: cfg.access_ttl.whole_seconds(),
+        refresh_token,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -71,6 +95,7 @@ mod tests {
             Duration::seconds(900),
             Duration::seconds(3600),
             String::from("refresh_token"),
+            false,
         )
         .expect("test config should be valid")
     }

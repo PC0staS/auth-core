@@ -240,8 +240,13 @@ pub(crate) async fn consume_password_reset_token(
         .execute(&mut *tx)
         .await?;
 
+    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
     tx.commit().await?;
-    Ok((user_id))
+    Ok(user_id)
 }
 
 #[cfg(test)]

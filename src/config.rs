@@ -1,8 +1,10 @@
+#[derive(Clone)]
 pub struct Config {
-    pub(crate) jwt_secret: Vec<u8>,         // Secret key for signing JWTs
-    pub(crate) access_ttl: time::Duration,  // Time-to-live for access tokens
-    pub(crate) refresh_ttl: time::Duration, // Time-to-live for refresh tokens
-    pub(crate) cookie_name: String,         // Name of the cookie to store the refresh token
+    pub(crate) jwt_secret: Vec<u8>,          // Secret key for signing JWTs
+    pub(crate) access_ttl: time::Duration,   // Time-to-live for access tokens
+    pub(crate) refresh_ttl: time::Duration,  // Time-to-live for refresh tokens
+    pub(crate) cookie_name: String,          // Name of the cookie to store the refresh token
+    pub(crate) require_verified_email: bool, // Whether to require email verification for login
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -24,6 +26,7 @@ impl Config {
         access_ttl: impl Into<time::Duration>,
         refresh_ttl: impl Into<time::Duration>,
         cookie_name: impl Into<String>,
+        require_verified_email: bool,
     ) -> Result<Self, ConfigError> {
         let jwt_secret = secret.into();
         let access_ttl = access_ttl.into();
@@ -45,6 +48,7 @@ impl Config {
             access_ttl,
             refresh_ttl,
             cookie_name,
+            require_verified_email,
         })
     }
 
@@ -63,8 +67,16 @@ impl Config {
             .ok_or(ConfigError::InvalidTtl)?;
         let cookie_name =
             std::env::var("COOKIE_NAME").unwrap_or_else(|_| "refresh_token".to_string());
-
-        Self::new(secret, access_ttl, refresh_ttl, cookie_name)
+        let require_verified_email = std::env::var("REQUIRE_VERIFIED_EMAIL")
+            .map(|v| v == "true")
+            .unwrap_or(false);
+        Self::new(
+            secret,
+            access_ttl,
+            refresh_ttl,
+            cookie_name,
+            require_verified_email,
+        )
     }
 }
 
@@ -79,6 +91,7 @@ mod tests {
             Duration::seconds(access_seconds),
             Duration::seconds(refresh_seconds),
             String::from("refresh_token"),
+            false,
         )
     }
 
@@ -90,6 +103,7 @@ mod tests {
             Duration::seconds(900),
             Duration::seconds(3600),
             String::from("refresh_token"),
+            false,
         );
         assert!(matches!(result, Err(ConfigError::SecretTooShort)));
     }
@@ -107,6 +121,7 @@ mod tests {
             Duration::seconds(900),
             Duration::seconds(3600),
             String::new(),
+            false,
         );
         assert!(matches!(result, Err(ConfigError::EmptyCookieName)));
     }
