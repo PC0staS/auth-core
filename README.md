@@ -52,15 +52,20 @@ entropía real; no hay nada que adivinar, así que hashear rápido basta.
 ## Tablas
 
 ```sql
-users(id uuid pk, email citext unique, password_hash text nullable,
-      email_verified_at timestamptz, disabled_at timestamptz, created_at)
-refresh_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
-               family_id uuid, expires_at, revoked_at)
-password_reset_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
-                      expires_at, used_at)
-oauth_accounts(id uuid pk, user_id uuid fk, provider text,
-               provider_user_id text, unique(provider, provider_user_id))
+auth.users(id uuid pk, email citext unique, password_hash text nullable,
+           email_verified_at timestamptz, disabled_at timestamptz, created_at)
+auth.refresh_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
+                    family_id uuid, expires_at, revoked_at)
+auth.password_reset_tokens(id uuid pk, user_id uuid fk, token_hash bytea,
+                           expires_at, used_at)
+auth.oauth_accounts(id uuid pk, user_id uuid fk, provider text,
+                    provider_user_id text, unique(provider, provider_user_id))
 ```
+
+Todo lo de la crate vive en el schema **`auth`**. La app es libre de usar `public`
+(o el que quiera) sin colisiones. Ojo: `_sqlx_migrations` lo sigue creando cada
+migrador en `public`, así que si la app tiene migraciones propias necesitan
+versiones a partir de `1001` y `Migrator::set_ignore_missing(true)`.
 
 `password_hash` es nullable: los usuarios de OAuth no tienen contraseña.
 

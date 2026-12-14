@@ -21,7 +21,7 @@ pub async fn create_user(
     let mut tx = pool.begin().await?;
 
     let user = sqlx::query_as::<_, User>(
-        "INSERT INTO users (username, email, password_hash) VALUES ($1, $2, $3) RETURNING *",
+        "INSERT INTO auth.users (username, email, password_hash) VALUES ($1, $2, $3) RETURNING *",
     )
     .bind(username)
     .bind(email)
@@ -35,7 +35,7 @@ pub async fn create_user(
 }
 
 pub async fn find_user_by_email(pool: &PgPool, email: &str) -> Result<Option<User>, AuthError> {
-    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE lower(email) = lower($1)")
+    let user = sqlx::query_as::<_, User>("SELECT * FROM auth.users WHERE lower(email) = lower($1)")
         .bind(email)
         .fetch_optional(pool)
         .await?;
@@ -47,7 +47,7 @@ pub async fn find_user_by_username(
     pool: &PgPool,
     username: &str,
 ) -> Result<Option<User>, AuthError> {
-    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE lower(username) = lower($1)")
+    let user = sqlx::query_as::<_, User>("SELECT * FROM auth.users WHERE lower(username) = lower($1)")
         .bind(username)
         .fetch_optional(pool)
         .await?;
@@ -59,7 +59,7 @@ pub async fn find_user_by_id(
     pool: &PgPool,
     user_id: sqlx::types::Uuid,
 ) -> Result<Option<User>, AuthError> {
-    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1")
+    let user = sqlx::query_as::<_, User>("SELECT * FROM auth.users WHERE id = $1")
         .bind(user_id)
         .fetch_optional(pool)
         .await?;
@@ -72,7 +72,7 @@ pub async fn update_user_email_verified_at(
     user_id: sqlx::types::Uuid,
     email_verified_at: sqlx::types::time::OffsetDateTime,
 ) -> Result<(), AuthError> {
-    sqlx::query("UPDATE users SET email_verified_at = $1 WHERE id = $2")
+    sqlx::query("UPDATE auth.users SET email_verified_at = $1 WHERE id = $2")
         .bind(email_verified_at)
         .bind(user_id)
         .execute(pool)
@@ -86,7 +86,7 @@ pub async fn update_user_password_hash(
     user_id: sqlx::types::Uuid,
     password_hash: &str,
 ) -> Result<(), AuthError> {
-    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+    sqlx::query("UPDATE auth.users SET password_hash = $1 WHERE id = $2")
         .bind(password_hash)
         .bind(user_id)
         .execute(pool)
@@ -96,7 +96,7 @@ pub async fn update_user_password_hash(
 }
 
 pub async fn delete_user(pool: &PgPool, user_id: sqlx::types::Uuid) -> Result<(), AuthError> {
-    sqlx::query("DELETE FROM users WHERE id = $1")
+    sqlx::query("DELETE FROM auth.users WHERE id = $1")
         .bind(user_id)
         .execute(pool)
         .await?;
@@ -114,7 +114,7 @@ pub(crate) async fn rotate_refresh_token(
 
     let stored = sqlx::query(
         "SELECT rt.user_id, rt.family_id, rt.revoked_at, rt.expires_at, u.disabled_at
-         FROM refresh_tokens rt JOIN users u ON u.id = rt.user_id
+         FROM auth.refresh_tokens rt JOIN auth.users u ON u.id = rt.user_id
          WHERE rt.token_hash = $1 FOR UPDATE OF rt",
     )
     .bind(presented_hash)
@@ -131,7 +131,7 @@ pub(crate) async fn rotate_refresh_token(
     if disabled_at.is_some() {
         // A disabled account must not be able to extend its session, and whatever
         // it is holding right now dies with the family.
-        sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = $1")
+        sqlx::query("UPDATE auth.refresh_tokens SET revoked_at = now() WHERE family_id = $1")
             .bind(family_id)
             .execute(&mut *tx)
             .await?;
@@ -141,7 +141,7 @@ pub(crate) async fn rotate_refresh_token(
 
     if revoked_at.is_some() {
         // If the token has already been revoked, we revoke all tokens in the same family to prevent token reuse.
-        sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE family_id = $1")
+        sqlx::query("UPDATE auth.refresh_tokens SET revoked_at = now() WHERE family_id = $1")
             .bind(family_id)
             .execute(&mut *tx)
             .await?;
@@ -154,13 +154,13 @@ pub(crate) async fn rotate_refresh_token(
         return Err(AuthError::InvalidRefreshToken);
     }
 
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1")
+    sqlx::query("UPDATE auth.refresh_tokens SET revoked_at = now() WHERE token_hash = $1")
         .bind(presented_hash)
         .execute(&mut *tx)
         .await?;
 
     sqlx::query(
-        "INSERT INTO refresh_tokens (user_id, token_hash, family_id, expires_at)
+        "INSERT INTO auth.refresh_tokens (user_id, token_hash, family_id, expires_at)
          VALUES ($1, $2, $3, $4)",
     )
     .bind(user_id)
@@ -181,7 +181,7 @@ pub(crate) async fn create_refresh_token(
     expires_at: OffsetDateTime,
 ) -> Result<(), AuthError> {
     sqlx::query(
-        "INSERT INTO refresh_tokens (user_id, token_hash, family_id, expires_at) VALUES ($1, $2,gen_random_uuid(), $3)",
+        "INSERT INTO auth.refresh_tokens (user_id, token_hash, family_id, expires_at) VALUES ($1, $2,gen_random_uuid(), $3)",
     ).bind(user_id).bind(token_hash).bind(expires_at).execute(pool).await?;
     Ok(())
 }
@@ -190,7 +190,7 @@ pub(crate) async fn revoke_refresh_token(
     pool: &PgPool,
     token_hash: &[u8],
 ) -> Result<(), AuthError> {
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE token_hash = $1")
+    sqlx::query("UPDATE auth.refresh_tokens SET revoked_at = now() WHERE token_hash = $1")
         .bind(token_hash)
         .execute(pool)
         .await?;
@@ -204,7 +204,7 @@ pub(crate) async fn create_password_reset_token(
     expires_at: OffsetDateTime,
 ) -> Result<(), AuthError> {
     sqlx::query(
-        "INSERT INTO password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)",
+        "INSERT INTO auth.password_reset_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)",
     )
     .bind(user_id)
     .bind(token_hash)
@@ -222,7 +222,7 @@ pub(crate) async fn consume_password_reset_token(
     let mut tx = pool.begin().await?;
 
     let stored = sqlx::query(
-        "SELECT expires_at, user_id, used_at FROM password_reset_tokens WHERE token_hash = $1 FOR UPDATE",
+        "SELECT expires_at, user_id, used_at FROM auth.password_reset_tokens WHERE token_hash = $1 FOR UPDATE",
     )
     .bind(token_hash)
     .fetch_optional(&mut *tx)
@@ -238,18 +238,18 @@ pub(crate) async fn consume_password_reset_token(
         return Err(AuthError::InvalidPasswordResetToken);
     }
 
-    sqlx::query("UPDATE password_reset_tokens SET used_at = now() WHERE token_hash = $1")
+    sqlx::query("UPDATE auth.password_reset_tokens SET used_at = now() WHERE token_hash = $1")
         .bind(token_hash)
         .execute(&mut *tx)
         .await?;
 
-    sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
+    sqlx::query("UPDATE auth.users SET password_hash = $1 WHERE id = $2")
         .bind(new_password_hash)
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
 
-    sqlx::query("UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1")
+    sqlx::query("UPDATE auth.refresh_tokens SET revoked_at = now() WHERE user_id = $1")
         .bind(user_id)
         .execute(&mut *tx)
         .await?;
@@ -270,7 +270,7 @@ mod tests {
 
     async fn live_refresh_token_count(pool: &PgPool, user_id: Uuid) -> i64 {
         sqlx::query_scalar(
-            "SELECT count(*) FROM refresh_tokens WHERE user_id = $1 AND revoked_at IS NULL",
+            "SELECT count(*) FROM auth.refresh_tokens WHERE user_id = $1 AND revoked_at IS NULL",
         )
         .bind(user_id)
         .fetch_one(pool)
@@ -344,7 +344,7 @@ mod tests {
         create_refresh_token(&pool, user.id, &token_hash, one_hour_from_now())
             .await
             .expect("refresh token should be stored");
-        sqlx::query("UPDATE users SET disabled_at = now() WHERE id = $1")
+        sqlx::query("UPDATE auth.users SET disabled_at = now() WHERE id = $1")
             .bind(user.id)
             .execute(&pool)
             .await

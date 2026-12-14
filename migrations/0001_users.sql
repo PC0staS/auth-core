@@ -1,4 +1,8 @@
-CREATE TABLE users (
+-- Everything this crate owns lives in the `auth` schema. The host app keeps
+-- `public` (or any schema it prefers) for its own tables, with no name collisions.
+CREATE SCHEMA IF NOT EXISTS auth;
+
+CREATE TABLE auth.users (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     username TEXT NOT NULL,
     email TEXT NOT NULL,
@@ -8,11 +12,11 @@ CREATE TABLE users (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE UNIQUE INDEX idx_users_email_lower ON users (lower(email));
-CREATE UNIQUE INDEX idx_users_username_lower ON users (lower(username));
+CREATE UNIQUE INDEX idx_users_email_lower ON auth.users (lower(email));
+CREATE UNIQUE INDEX idx_users_username_lower ON auth.users (lower(username));
 
 
-CREATE FUNCTION set_updated_at() RETURNS trigger AS $$
+CREATE FUNCTION auth.set_updated_at() RETURNS trigger AS $$
 BEGIN
     NEW.updated_at = now();
     RETURN NEW;
@@ -20,6 +24,6 @@ END;
 $$ LANGUAGE plpgsql;
 
 CREATE TRIGGER users_set_updated_at
-    BEFORE UPDATE ON users
+    BEFORE UPDATE ON auth.users
     FOR EACH ROW
-    EXECUTE FUNCTION set_updated_at();
+    EXECUTE FUNCTION auth.set_updated_at();

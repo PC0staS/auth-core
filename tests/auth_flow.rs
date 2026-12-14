@@ -191,7 +191,7 @@ async fn reusing_a_rotated_refresh_token_revokes_the_family(pool: PgPool) {
 async fn disabled_account_cannot_log_in(pool: PgPool) {
     assert_eq!(register(&pool).await.status(), StatusCode::CREATED);
 
-    sqlx::query("UPDATE users SET disabled_at = now() WHERE lower(email) = lower($1)")
+    sqlx::query("UPDATE auth.users SET disabled_at = now() WHERE lower(email) = lower($1)")
         .bind(EMAIL)
         .execute(&pool)
         .await
