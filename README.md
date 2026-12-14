@@ -268,6 +268,31 @@ let protected = Router::new()
     ));
 ```
 
+### Optional auth (public but owner-aware)
+
+`AuthUser` also implements `OptionalFromRequestParts`, so a handler can take
+`Option<AuthUser>`. It is `Some` when the request carries a valid token, and `None`
+when there is no token, the token is invalid/expired, or the user is not eligible
+(unverified under `REQUIRE_VERIFIED_EMAIL`). Database errors still fail the request.
+
+```rust
+use auth_core::models::AuthUser;
+use axum::{extract::Path, response::IntoResponse};
+use uuid::Uuid;
+
+async fn get_profile(
+    viewer: Option<AuthUser>,
+    Path(target_id): Path<Uuid>,
+) -> impl IntoResponse {
+    let is_owner = viewer.is_some_and(|v| v.user_id == target_id);
+    // return private fields when is_owner, public fields otherwise
+    let _ = (is_owner, target_id);
+}
+```
+
+This is the pattern for public profiles that show extra data to the owner, without
+maintaining separate public and authenticated routes.
+
 ## Tokens and cookies
 
 - **Access token**: JWT HS256, default 15 min, sent as `Authorization: Bearer`. Validated by
