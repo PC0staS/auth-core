@@ -107,12 +107,25 @@ async fn register(pool: &PgPool) -> Response {
         .expect("router should answer")
 }
 
-#[sqlx::test]
-async fn register_returns_201_and_me_returns_the_user(pool: PgPool) {
-    let response = register(&pool).await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+async fn login(pool: &PgPool) -> Response {
+    app(pool.clone())
+        .oneshot(post("/auth/login", &credentials()))
+        .await
+        .expect("router should answer")
+}
 
-    let access_token = body_json(response).await["access_token"]
+async fn register_and_login(pool: &PgPool) -> Response {
+    assert_eq!(register(pool).await.status(), StatusCode::CREATED);
+    let logged_in = login(pool).await;
+    assert_eq!(logged_in.status(), StatusCode::OK);
+    logged_in
+}
+
+#[sqlx::test]
+async fn register_returns_201_without_a_session_and_me_returns_the_user(pool: PgPool) {
+    assert_eq!(register(&pool).await.status(), StatusCode::CREATED);
+
+    let access_token = body_json(login(&pool).await).await["access_token"]
         .as_str()
         .expect("access token should be a string")
         .to_string();
@@ -155,7 +168,7 @@ async fn me_without_a_bearer_token_is_401_and_advertises_bearer(pool: PgPool) {
 
 #[sqlx::test]
 async fn reusing_a_rotated_refresh_token_revokes_the_family(pool: PgPool) {
-    let first = refresh_cookie(&register(&pool).await);
+    let first = refresh_cookie(&register_and_login(&pool).await);
 
     let rotated = app(pool.clone())
         .oneshot(refresh_with(&first))
@@ -270,7 +283,7 @@ async fn forgot_password_mails_an_unknown_address_nothing(pool: PgPool) {
 
 #[sqlx::test]
 async fn reset_password_replaces_the_hash_and_kills_existing_sessions(pool: PgPool) {
-    let cookie = refresh_cookie(&register(&pool).await);
+    let cookie = refresh_cookie(&register_and_login(&pool).await);
     let mailer = Arc::new(CapturingMailer::default());
 
     let forgot = app_with(pool.clone(), Some(mailer.clone()))

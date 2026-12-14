@@ -46,6 +46,9 @@ GET  /auth/oauth/:provider/callback
 - **Rotación**: cada refresh borra su fila y crea otra con el mismo `family_id`.
   Reutilizar un token ya rotado revoca la familia entera (= robo).
 
+`POST /auth/register` **no** emite sesión: devuelve 201 sin cuerpo. La sesión
+nace en `login` (y se renueva en `refresh`). Registrar no es identificarse.
+
 Por qué SHA-256 y no Argon2 en el refresh: el token ya tiene 256 bits de
 entropía real; no hay nada que adivinar, así que hashear rápido basta.
 
