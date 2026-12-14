@@ -47,10 +47,11 @@ pub async fn find_user_by_username(
     pool: &PgPool,
     username: &str,
 ) -> Result<Option<User>, AuthError> {
-    let user = sqlx::query_as::<_, User>("SELECT * FROM auth.users WHERE lower(username) = lower($1)")
-        .bind(username)
-        .fetch_optional(pool)
-        .await?;
+    let user =
+        sqlx::query_as::<_, User>("SELECT * FROM auth.users WHERE lower(username) = lower($1)")
+            .bind(username)
+            .fetch_optional(pool)
+            .await?;
 
     Ok(user)
 }
@@ -250,6 +251,67 @@ pub(crate) async fn consume_password_reset_token(
         .await?;
 
     sqlx::query("UPDATE auth.refresh_tokens SET revoked_at = now() WHERE user_id = $1")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(user_id)
+}
+
+pub(crate) async fn create_email_verification_token(
+    pool: &PgPool,
+    user_id: Uuid,
+    token_hash: &[u8],
+    expires_at: OffsetDateTime,
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "INSERT INTO auth.email_verification_tokens (user_id, token_hash, expires_at) VALUES ($1, $2, $3)",
+    )
+    .bind(user_id)
+    .bind(token_hash)
+    .bind(expires_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn consume_email_verification_token(
+    pool: &PgPool,
+    token_hash: &[u8],
+) -> Result<Uuid, AuthError> {
+    let mut tx = pool.begin().await?;
+
+    let stored = sqlx::query(
+        "SELECT expires_at, user_id, used_at FROM auth.email_verification_tokens WHERE token_hash = $1 FOR UPDATE",
+    )
+    .bind(token_hash)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(AuthError::InvalidEmailVerificationToken)?;
+
+    let expires_at: OffsetDateTime = stored.try_get("expires_at")?;
+    let user_id: Uuid = stored.try_get("user_id")?;
+    let used_at: Option<OffsetDateTime> = stored.try_get("used_at")?;
+
+    if used_at.is_some() {
+        // Idempotent: link scanners and double clicks must not turn a good
+        // verification into an error page. The token already did its job.
+        tx.commit().await?;
+        return Ok(user_id);
+    }
+
+    if expires_at <= OffsetDateTime::now_utc() {
+        tx.commit().await?;
+        return Err(AuthError::InvalidEmailVerificationToken);
+    }
+
+    sqlx::query("UPDATE auth.email_verification_tokens SET used_at = now() WHERE token_hash = $1")
+        .bind(token_hash)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("UPDATE auth.users SET email_verified_at = now() WHERE id = $1")
         .bind(user_id)
         .execute(&mut *tx)
         .await?;

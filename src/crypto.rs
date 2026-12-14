@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::{config::Config, db, error::AuthError, models::Session};
 
 pub(crate) const RESET_TTL: time::Duration = time::Duration::minutes(15);
+pub(crate) const VERIFY_TTL: time::Duration = time::Duration::hours(24);
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct AccessClaims {

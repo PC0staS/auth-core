@@ -16,32 +16,51 @@ const EMAIL: &str = "pablo@example.com";
 const PASSWORD: &str = "Secreta123!";
 
 #[derive(Default)]
-struct CapturingMailer(Mutex<Option<String>>);
+struct CapturingMailer {
+    reset: Mutex<Option<String>>,
+    verification: Mutex<Option<String>>,
+}
 
 impl Mailer for CapturingMailer {
     fn send_password_reset(&self, _email: &str, token: &str) {
-        *self.0.lock().unwrap() = Some(token.to_string());
+        *self.reset.lock().unwrap() = Some(token.to_string());
+    }
+
+    fn send_email_verification(&self, _email: &str, token: &str) {
+        *self.verification.lock().unwrap() = Some(token.to_string());
     }
 }
 
 impl CapturingMailer {
-    fn last_token(&self) -> String {
-        self.0
+    fn reset_token(&self) -> String {
+        self.reset
             .lock()
             .unwrap()
             .clone()
-            .expect("the mailer should have received a token")
+            .expect("the mailer should have received a reset token")
+    }
+
+    fn verification_token(&self) -> String {
+        self.verification
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("the mailer should have received a verification token")
     }
 }
 
-fn app_with(pool: PgPool, mailer: Option<Arc<dyn Mailer>>) -> Router {
+fn app_with(
+    pool: PgPool,
+    mailer: Option<Arc<dyn Mailer>>,
+    require_verified_email: bool,
+) -> Router {
     let config = Config::new(
         vec![7u8; 32],
         Duration::minutes(15),
         Duration::days(30),
         "refresh_token",
         false,
-        false,
+        require_verified_email,
         "/auth",
     )
     .expect("test config should be valid");
@@ -54,7 +73,7 @@ fn app_with(pool: PgPool, mailer: Option<Arc<dyn Mailer>>) -> Router {
 }
 
 fn app(pool: PgPool) -> Router {
-    app_with(pool, None)
+    app_with(pool, None, false)
 }
 
 fn credentials() -> Value {
@@ -77,6 +96,32 @@ fn refresh_with(cookie: &str) -> Request<Body> {
         .method("POST")
         .uri("/auth/refresh")
         .header(header::COOKIE, cookie)
+        .body(Body::empty())
+        .expect("request should build")
+}
+
+fn get(uri: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(uri)
+        .body(Body::empty())
+        .expect("request should build")
+}
+
+fn me_request(access: &str) -> Request<Body> {
+    Request::builder()
+        .uri("/auth/me")
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .body(Body::empty())
+        .expect("request should build")
+}
+
+fn post_bearer(uri: &str, access: &str) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("x-forwarded-for", "203.0.113.7")
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
         .body(Body::empty())
         .expect("request should build")
 }
@@ -265,7 +310,7 @@ async fn bursts_above_the_limit_get_429_with_retry_after(pool: PgPool) {
 async fn forgot_password_mails_an_unknown_address_nothing(pool: PgPool) {
     let mailer = Arc::new(CapturingMailer::default());
 
-    let response = app_with(pool, Some(mailer.clone()))
+    let response = app_with(pool, Some(mailer.clone()), false)
         .oneshot(post(
             "/auth/forgot-password",
             &json!({ "email": "nadie@example.com" }),
@@ -278,7 +323,10 @@ async fn forgot_password_mails_an_unknown_address_nothing(pool: PgPool) {
         StatusCode::NO_CONTENT,
         "same response whether the email exists or not"
     );
-    assert!(mailer.0.lock().unwrap().is_none(), "no token for ghosts");
+    assert!(
+        mailer.reset.lock().unwrap().is_none(),
+        "no token for ghosts"
+    );
 }
 
 #[sqlx::test]
@@ -286,12 +334,12 @@ async fn reset_password_replaces_the_hash_and_kills_existing_sessions(pool: PgPo
     let cookie = refresh_cookie(&register_and_login(&pool).await);
     let mailer = Arc::new(CapturingMailer::default());
 
-    let forgot = app_with(pool.clone(), Some(mailer.clone()))
+    let forgot = app_with(pool.clone(), Some(mailer.clone()), false)
         .oneshot(post("/auth/forgot-password", &json!({ "email": EMAIL })))
         .await
         .unwrap();
     assert_eq!(forgot.status(), StatusCode::NO_CONTENT);
-    let token = mailer.last_token();
+    let token = mailer.reset_token();
 
     let reset = app(pool.clone())
         .oneshot(post(

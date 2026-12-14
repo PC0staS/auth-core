@@ -31,6 +31,8 @@ pub enum AuthError {
     InvalidPasswordResetToken,
     #[error("missing or malformed authorization header")]
     MissingToken,
+    #[error("email verification token is invalid or expired")]
+    InvalidEmailVerificationToken,
 }
 
 impl From<sqlx::Error> for AuthError {
@@ -54,7 +56,8 @@ impl IntoResponse for AuthError {
             AuthError::EmailTaken | AuthError::UsernameTaken => axum::http::StatusCode::CONFLICT,
             AuthError::UserNotFound => axum::http::StatusCode::NOT_FOUND,
             AuthError::UsernameOrEmailMissing => axum::http::StatusCode::BAD_REQUEST,
-            AuthError::InvalidRefreshToken
+            AuthError::InvalidEmailVerificationToken
+            | AuthError::InvalidRefreshToken
             | AuthError::InvalidPasswordResetToken
             | AuthError::MissingToken
             | AuthError::InvalidToken(_) => axum::http::StatusCode::UNAUTHORIZED,

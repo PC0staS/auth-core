@@ -74,6 +74,12 @@ pub struct ResetPasswordRequest {
     pub password: String,
 }
 
+/// Query string of `GET /auth/verify-email?token=...`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifyEmailQuery {
+    pub token: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Session {
     pub access_token: String,

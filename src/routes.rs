@@ -28,6 +28,10 @@ pub fn router() -> Router<AppState> {
             "/auth/forgot-password",
             post(handlers::handle_forgot_password),
         )
+        .route(
+            "/auth/resend-verification",
+            post(handlers::handle_resend_verification),
+        )
         .layer(governor);
 
     Router::new()
@@ -41,5 +45,6 @@ pub fn router() -> Router<AppState> {
             "/auth/reset-password",
             post(handlers::handle_reset_password),
         )
+        .route("/auth/verify-email", get(handlers::handle_verify_email))
         .merge(throttled)
 }

@@ -1,7 +1,7 @@
 use axum::{
     Json,
-    extract::State,
-    http::StatusCode,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use axum_extra::extract::{
@@ -13,9 +13,10 @@ use crate::{
     config::Config,
     crypto, db,
     error::AuthError,
+    extract::user_id_from_bearer,
     models::{
         AuthUser, ForgotPasswordRequest, ResetPasswordRequest, SessionResponse, UserCreateRequest,
-        UserLoginRequest, UserResponse,
+        UserLoginRequest, UserResponse, VerifyEmailQuery,
     },
     state::AppState,
 };
@@ -42,7 +43,7 @@ pub async fn handle_register(
 ) -> Result<StatusCode, AuthError> {
     let hashed_password = crypto::hash_password(&payload.password)?;
 
-    db::create_user(
+    let user = db::create_user(
         &state.pool,
         &payload.username,
         &payload.email,
@@ -50,8 +51,75 @@ pub async fn handle_register(
     )
     .await?;
 
+    if state.config.require_verified_email {
+        let token = crypto::generate_refresh_token()?;
+        db::create_email_verification_token(
+            &state.pool,
+            user.id,
+            &crypto::hash_refresh_token(&token),
+            time::OffsetDateTime::now_utc() + crypto::VERIFY_TTL,
+        )
+        .await?;
+
+        match &state.mailer {
+            Some(mailer) => mailer.send_email_verification(&user.email, &token),
+            None => tracing::warn!(
+                email = %user.email,
+                token = %token,
+                "no mailer configured: logging the verification token"
+            ),
+        }
+    }
+
     // No session here: a session is what you get for proving you can log in.
     Ok(StatusCode::CREATED)
+}
+
+pub async fn handle_verify_email(
+    State(state): State<AppState>,
+    Query(payload): Query<VerifyEmailQuery>,
+) -> Result<StatusCode, AuthError> {
+    db::consume_email_verification_token(
+        &state.pool,
+        &crypto::hash_refresh_token(&payload.token),
+    )
+    .await?;
+
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Unverified users are the only ones who need this, so it cannot go through
+/// `AuthUser`: the extractor rejects exactly them when the flag is on.
+pub async fn handle_resend_verification(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<StatusCode, AuthError> {
+    let user_id = user_id_from_bearer(&headers, &state.config)?;
+    let user = db::find_user_by_id(&state.pool, user_id)
+        .await?
+        .ok_or(AuthError::UserNotFound)?;
+
+    if user.email_verified_at.is_none() {
+        let token = crypto::generate_refresh_token()?;
+        db::create_email_verification_token(
+            &state.pool,
+            user.id,
+            &crypto::hash_refresh_token(&token),
+            time::OffsetDateTime::now_utc() + crypto::VERIFY_TTL,
+        )
+        .await?;
+
+        match &state.mailer {
+            Some(mailer) => mailer.send_email_verification(&user.email, &token),
+            None => tracing::warn!(
+                email = %user.email,
+                token = %token,
+                "no mailer configured: logging the verification token"
+            ),
+        }
+    }
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn handle_login(
@@ -117,11 +185,9 @@ pub async fn handle_refresh(State(state): State<AppState>, jar: CookieJar) -> Re
         )
             .into_response(),
         // Revoked or reused: the cookie is dead, drop it so the client stops retrying.
-        Err(e @ (AuthError::InvalidRefreshToken | AuthError::AccountDisabled)) => (
-            jar.remove(dead_cookie(&state.config)),
-            e,
-        )
-            .into_response(),
+        Err(e @ (AuthError::InvalidRefreshToken | AuthError::AccountDisabled)) => {
+            (jar.remove(dead_cookie(&state.config)), e).into_response()
+        }
         // Transient failure: do NOT sign the user out for a DB hiccup.
         Err(e) => e.into_response(),
     }
