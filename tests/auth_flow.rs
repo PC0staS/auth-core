@@ -762,3 +762,82 @@ async fn put_me_updates_only_the_fields_provided(pool: PgPool) {
         "the password must not be blanked to an empty string"
     );
 }
+
+fn get_bearer(uri: &str, access: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .body(Body::empty())
+        .expect("request should build")
+}
+
+fn delete_bearer(uri: &str, access: &str) -> Request<Body> {
+    Request::builder()
+        .method("DELETE")
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {access}"))
+        .body(Body::empty())
+        .expect("request should build")
+}
+
+#[sqlx::test]
+async fn icon_upload_roundtrip_and_validation(pool: PgPool) {
+    register_and_login(&pool).await;
+    let app = app(pool);
+    let access = access_token(app.clone()).await;
+
+    // Accepts a data URL and stores the raw PNG bytes.
+    let upload = app
+        .clone()
+        .oneshot(put_bearer_json(
+            "/auth/me/icon",
+            &access,
+            &json!({ "icon": "data:image/png;base64,iVBORw0KGgo=" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(upload.status(), StatusCode::NO_CONTENT);
+
+    let fetched = app
+        .clone()
+        .oneshot(get_bearer("/auth/me/icon", &access))
+        .await
+        .unwrap();
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(
+        fetched.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    let bytes = to_bytes(fetched.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(&bytes[..], &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+
+    // Non-image content is rejected.
+    let bad = app
+        .clone()
+        .oneshot(put_bearer_json(
+            "/auth/me/icon",
+            &access,
+            &json!({ "icon": "aGVsbG8=" }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+    // Reading requires authentication.
+    let anonymous = app.clone().oneshot(get("/auth/me/icon")).await.unwrap();
+    assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+
+    // Deleting removes it.
+    let deleted = app
+        .clone()
+        .oneshot(delete_bearer("/auth/me/icon", &access))
+        .await
+        .unwrap();
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    let gone = app
+        .oneshot(get_bearer("/auth/me/icon", &access))
+        .await
+        .unwrap();
+    assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+}

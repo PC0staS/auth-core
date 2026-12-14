@@ -380,6 +380,49 @@ pub(crate) async fn consume_oauth_state(
     Ok(row)
 }
 
+pub(crate) async fn upsert_icon(
+    pool: &PgPool,
+    user_id: Uuid,
+    content_type: &str,
+    data: &[u8],
+) -> Result<(), AuthError> {
+    sqlx::query(
+        "INSERT INTO auth.icons (user_id, content_type, data, updated_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (user_id) DO UPDATE
+         SET content_type = EXCLUDED.content_type,
+             data = EXCLUDED.data,
+             updated_at = now()",
+    )
+    .bind(user_id)
+    .bind(content_type)
+    .bind(data)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn get_icon(
+    pool: &PgPool,
+    user_id: Uuid,
+) -> Result<Option<(String, Vec<u8>)>, AuthError> {
+    let icon = sqlx::query_as::<_, (String, Vec<u8>)>(
+        "SELECT content_type, data FROM auth.icons WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(icon)
+}
+
+pub(crate) async fn delete_icon(pool: &PgPool, user_id: Uuid) -> Result<(), AuthError> {
+    sqlx::query("DELETE FROM auth.icons WHERE user_id = $1")
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

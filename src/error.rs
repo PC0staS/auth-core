@@ -41,6 +41,10 @@ pub enum AuthError {
     OAuth(String),
     #[error("invalid oauth callback")]
     OAuthCallbackInvalid,
+    #[error("icon must be a supported image (png, jpeg, gif, webp)")]
+    InvalidIcon,
+    #[error("icon is too large")]
+    IconTooLarge,
 }
 
 impl From<sqlx::Error> for AuthError {
@@ -66,7 +70,10 @@ impl IntoResponse for AuthError {
                 axum::http::StatusCode::NOT_FOUND
             }
             AuthError::UsernameOrEmailMissing => axum::http::StatusCode::BAD_REQUEST,
-            AuthError::OAuthCallbackInvalid => axum::http::StatusCode::BAD_REQUEST,
+            AuthError::OAuthCallbackInvalid | AuthError::InvalidIcon => {
+                axum::http::StatusCode::BAD_REQUEST
+            }
+            AuthError::IconTooLarge => axum::http::StatusCode::PAYLOAD_TOO_LARGE,
             AuthError::InvalidEmailVerificationToken
             | AuthError::InvalidRefreshToken
             | AuthError::InvalidPasswordResetToken

@@ -118,6 +118,12 @@ pub struct UserUpdateRequest {
     pub password: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IconUpload {
+    /// Base64 or a `data:<mime>;base64,...` URL.
+    pub icon: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct RefreshToken {
     pub id: Uuid,

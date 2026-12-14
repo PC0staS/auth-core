@@ -1,13 +1,14 @@
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Redirect, Response},
 };
 use axum_extra::extract::{
     CookieJar,
     cookie::{Cookie, SameSite},
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
 use oauth2::{
     AuthType, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointNotSet,
     EndpointSet, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, Scope, TokenResponse, TokenUrl,
@@ -20,8 +21,9 @@ use crate::{
     error::AuthError,
     extract::user_id_from_bearer,
     models::{
-        AuthUser, ForgotPasswordRequest, OAuthCallbackQuery, ResetPasswordRequest, SessionResponse,
-        UserCreateRequest, UserLoginRequest, UserResponse, UserUpdateRequest, VerifyEmailQuery,
+        AuthUser, ForgotPasswordRequest, IconUpload, OAuthCallbackQuery, ResetPasswordRequest,
+        SessionResponse, UserCreateRequest, UserLoginRequest, UserResponse, UserUpdateRequest,
+        VerifyEmailQuery,
     },
     oauth::{ExternalProfile, Provider, ProviderSettings},
     state::AppState,
@@ -577,4 +579,80 @@ async fn get_json<T: serde::de::DeserializeOwned>(
         .await
         .map_err(|e| AuthError::OAuth(e.to_string()))?;
     serde_json::from_str(&body).map_err(|e| AuthError::OAuth(e.to_string()))
+}
+
+const MAX_ICON_BYTES: usize = 256 * 1024; // 256 KiB
+
+/// Identifies the image by its magic bytes, never by the client's Content-Type.
+fn sniff_image_type(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub async fn handle_put_icon(
+    State(state): State<AppState>,
+    AuthUser { user_id }: AuthUser,
+    Json(payload): Json<IconUpload>,
+) -> Result<StatusCode, AuthError> {
+    let encoded = payload
+        .icon
+        .split_once("base64,")
+        .map(|(_, rest)| rest)
+        .unwrap_or(payload.icon.as_str());
+
+    // Reject oversized payloads before decoding, so a huge string cannot allocate.
+    let max_encoded = MAX_ICON_BYTES.div_ceil(3) * 4;
+    if encoded.len() > max_encoded {
+        return Err(AuthError::IconTooLarge);
+    }
+
+    let data = STANDARD
+        .decode(encoded)
+        .map_err(|_| AuthError::InvalidIcon)?;
+    if data.len() > MAX_ICON_BYTES {
+        return Err(AuthError::IconTooLarge);
+    }
+
+    let content_type = sniff_image_type(&data).ok_or(AuthError::InvalidIcon)?;
+    db::upsert_icon(&state.pool, user_id, content_type, &data).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn handle_get_icon(
+    State(state): State<AppState>,
+    AuthUser { user_id }: AuthUser,
+) -> Result<Response, AuthError> {
+    let (content_type, data) = db::get_icon(&state.pool, user_id)
+        .await?
+        .ok_or(AuthError::UserNotFound)?;
+
+    let mut response = data.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(&content_type)
+            .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=300"),
+    );
+    Ok(response)
+}
+
+pub async fn handle_delete_icon(
+    State(state): State<AppState>,
+    AuthUser { user_id }: AuthUser,
+) -> Result<StatusCode, AuthError> {
+    db::delete_icon(&state.pool, user_id).await?;
+    Ok(StatusCode::NO_CONTENT)
 }

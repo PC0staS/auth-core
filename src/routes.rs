@@ -46,6 +46,12 @@ pub fn router() -> Router<AppState> {
                 .delete(handlers::handle_delete_account)
                 .put(handlers::handle_edit_account),
         )
+        .route(
+            "/auth/me/icon",
+            get(handlers::handle_get_icon)
+                .put(handlers::handle_put_icon)
+                .delete(handlers::handle_delete_icon),
+        )
         .route("/auth/logout", post(handlers::handle_logout))
         .route("/auth/refresh", post(handlers::handle_refresh))
         .route(

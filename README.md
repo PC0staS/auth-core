@@ -217,7 +217,10 @@ registered, and outer layers run first — add your layers after `.merge()`.
 | POST | `/auth/logout` | refresh cookie | `204` | Revokes the refresh token, clears the cookie. Idempotent. |
 | GET | `/auth/me` | Bearer | `200` user | Protected by the `AuthUser` extractor. |
 | DELETE | `/auth/me` | Bearer | `204` | Deletes the account (cascades sessions). |
-| PUT | `/auth/me` | Bearer | `204` | Body `{username?, email?, password?}`. Edits the account. |
+| PUT | `/auth/me` | Bearer | `204` | Body `{username?, email?, password?}`. Only provided fields change. |
+| GET | `/auth/me/icon` | Bearer | `200` bytes | Raw image + `Content-Type`. `404` if unset. |
+| PUT | `/auth/me/icon` | Bearer | `204` | Body `{icon}` (base64 or `data:` URL). Max 256 KB; png/jpeg/gif/webp only. |
+| DELETE | `/auth/me/icon` | Bearer | `204` | Removes the icon. |
 | POST | `/auth/forgot-password` | — | `204` | Body `{email}`. Always 204 (no user enumeration). |
 | POST | `/auth/reset-password` | — | `204` | Body `{token, password}`. Revokes all refresh tokens. |
 | GET | `/auth/verify-email?token=` | — | `204` | Idempotent (safe to prefetch). |
@@ -325,7 +328,14 @@ auth.oauth_accounts(id uuid pk, user_id uuid fk, provider text,
                     provider_user_id text, unique(provider, provider_user_id))
 auth.oauth_states(state text pk, provider text, code_verifier text,
                   created_at timestamptz, expires_at timestamptz)
+auth.icons(user_id uuid pk, content_type text, data bytea, updated_at timestamptz)
 ```
+
+Icons are stored as raw bytes in their own table (not on `auth.users`, so user lookups
+never load the blob). The type is detected from magic bytes (png/jpeg/gif/webp; SVG is
+rejected) and the decoded size is capped at 256 KB. `GET /auth/me/icon` uses Bearer auth,
+so a plain `<img src>` cannot authenticate — fetch it with the `Authorization` header and
+use a blob URL.
 
 - `password_hash` is nullable: OAuth-only users have no password.
 - `email` and `username` are unique (case-insensitive) and required.
